@@ -330,3 +330,6 @@ legend { font-weight: 700; padding: 0 6px; }
 .copy-row + .actions { margin-top: 12px; }
 .card details form, .card details + form { margin-top: 12px; }
 .card details summary { cursor: pointer; }
+.connect-howto { margin-top: 8px; }
+.connect-howto > summary { font-weight: 600; }
+.connect-howto code { overflow-wrap: anywhere; }

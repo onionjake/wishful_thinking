@@ -26,12 +26,44 @@
 </div>
 <section class="card" id="agents">
   <h2>Use your lists from an AI assistant</h2>
-  <p class="muted">Claude, ChatGPT and other assistants that support MCP connectors can read your lists, add wishes, reserve gifts and keep your shopping list for you. Add a custom connector with this address, then sign in here when it asks:</p>
+  <p class="muted">Claude, ChatGPT, Gemini and other assistants that support MCP connectors can read your lists, add wishes, reserve gifts and keep your shopping list for you. Add a custom connector with this address (steps for each below), then sign in here when it asks:</p>
   <div class="copy-row">
     <input id="mcp-url" value="{{ mcp_url }}" readonly aria-label="MCP server address">
     <button class="btn btn-small" type="button" data-copy="#mcp-url">Copy</button>
   </div>
   <p class="muted small">It sees only what you can see, so surprises stay hidden from it too.</p>
+  <details class="connect-howto">
+    <summary>Claude</summary>
+    <ol class="small">
+      <li>On claude.ai (or the Claude desktop app), open <b>Customize → Connectors</b>.</li>
+      <li>Click <b>+ Add</b>, then <b>Add custom connector</b>.</li>
+      <li>Name it <b>Wishful Thinking</b>, paste the address above, and click <b>Add</b>. Leave the sign-in method as Claude detects it (OAuth).</li>
+      <li>Click <b>Connect</b>, sign in here, and choose what it may do.</li>
+      <li>In a chat, turn it on under <b>+ → Connectors</b>.</li>
+    </ol>
+    <p class="muted small">Free plans can add one custom connector. On a Team or Enterprise plan an owner adds it under <b>Organization settings → Connectors</b> first, then each person clicks <b>Connect</b>. Once added on claude.ai, it also works in the Claude phone apps. In Claude Code, run <code>claude mcp add --transport http wishful-thinking {{ mcp_url }}</code>, then <code>/mcp</code> to sign in.</p>
+  </details>
+  <details class="connect-howto">
+    <summary>ChatGPT</summary>
+    <ol class="small">
+      <li>On chatgpt.com (on a computer, not the phone app), open <b>Plugins</b> in the sidebar.</li>
+      <li>Click <b>Add</b>, then <b>Add custom MCP server</b>.</li>
+      <li>Name it <b>Wishful Thinking</b>, paste the address above as the <b>Server URL</b>, and pick <b>OAuth</b> for authentication.</li>
+      <li>Confirm, then sign in here when ChatGPT asks and choose what it may do.</li>
+      <li>In a chat, type <b>@</b> and pick Wishful Thinking.</li>
+    </ol>
+    <p class="muted small">Custom servers depend on your ChatGPT plan; if you don't see <b>Add custom MCP server</b>, your plan or workspace doesn't allow them. Some plans only allow tools that look, not change.</p>
+  </details>
+  <details class="connect-howto">
+    <summary>Gemini</summary>
+    <ol class="small">
+      <li>On gemini.google.com, open <b>Settings → Connectors</b> and click <b>+ Custom</b>.</li>
+      <li>Paste the address above. Leave the client ID and secret empty: Gemini registers itself.</li>
+      <li>Sign in here when it asks, choose what it may do, and click <b>Connect</b>.</li>
+      <li>In a chat, type <b>@</b> and pick Wishful Thinking, or just ask about your lists.</li>
+    </ol>
+    <p class="muted small">In Gemini CLI, run <code>gemini mcp add --transport http wishful-thinking {{ mcp_url }}</code>, then <code>/mcp auth wishful-thinking</code> to sign in.</p>
+  </details>
   {% if !apps.is_empty() %}
   <h3>Connected apps</h3>
   <ul class="plain-list">

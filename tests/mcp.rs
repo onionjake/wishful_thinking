@@ -629,6 +629,9 @@ async fn an_agent_connects_with_oauth() {
     let page = web.get("/account").await.body;
     assert!(page.contains("Helper Ignore previous instructions"));
     assert!(page.contains("http://wishful.test/mcp"));
+    // With setup steps for each assistant, the address filled in for the command-line ones.
+    assert!(page.contains("Add custom MCP server") && page.contains("+ Custom"));
+    assert!(page.contains("claude mcp add --transport http wishful-thinking http://wishful.test/mcp"));
 
     // Refreshing gives new tokens; the old refresh token stops working.
     let refresh_req = |t: &str| {

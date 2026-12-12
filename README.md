@@ -216,6 +216,18 @@ under *Use your lists from an AI assistant*: `https://<your site>/mcp`. Add it t
 agent opens a sign-in page where the person picks *Read and change* or *Only look* and connects.
 Connected apps are listed on the Account page and can be disconnected there.
 
+The Account page has step-by-step instructions for each assistant. In short:
+
+| Assistant | Where to add it |
+| --- | --- |
+| Claude (claude.ai, desktop, phone) | *Customize → Connectors → + Add → Add custom connector*, paste the URL, *Add*, then *Connect*. On Team/Enterprise an owner adds it under *Organization settings → Connectors* first. Turn it on in a chat under *+ → Connectors*. |
+| Claude Code | `claude mcp add --transport http wishful-thinking https://<your site>/mcp`, then `/mcp` to sign in. |
+| ChatGPT (web) | *Plugins → Add → Add custom MCP server*, paste the URL as *Server URL*, authentication *OAuth*. Use it in a chat with `@`. Availability depends on the plan. |
+| Gemini (web) | *Settings → Connectors → + Custom*, paste the URL and leave client ID/secret empty (Gemini registers itself). Use it in a chat with `@`. |
+| Gemini CLI | `gemini mcp add --transport http wishful-thinking https://<your site>/mcp`, then `/mcp auth wishful-thinking`. |
+
+These menus move around; the vendors' help pages have the current paths.
+
 - **Transport.** Streamable HTTP via the official Rust SDK ([`rmcp`](https://crates.io/crates/rmcp)),
   stateless. It speaks the 2026-07-28 protocol and still answers clients that `initialize`.
 - **Sign-in.** A small OAuth 2.1 authorization server built in (`src/oauth`): protected-resource and
