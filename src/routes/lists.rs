@@ -7,8 +7,9 @@ use serde::Deserialize;
 use crate::auth::{self, redirect_flash};
 use crate::db::{self, Access, User, Wishlist};
 use crate::error::{AppError, AppResult};
-use crate::templates::{month_options, render, Ctx, ItemView, ListFormPage, ListPage, SharePage};
-use crate::util;
+use crate::service::items;
+use crate::service::lists::{self, ListInput, PublicLink, Sort, Viewer};
+use crate::templates::{month_options, render, Ctx, ListFormPage, ListPage, SharePage};
 use crate::AppState;
 
 /// Load a list and check the current user may edit it.
@@ -18,17 +19,7 @@ pub async fn editable_list(
     list_id: i64,
 ) -> AppResult<(Wishlist, Access, User)> {
     let user = ctx.require_user()?.clone();
-    let list = db::get_list(&state.db, list_id)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let access = db::list_access(&state.db, &list, Some(user.id)).await?;
-    if !access.can_edit() {
-        return Err(if access.can_view() {
-            AppError::Forbidden
-        } else {
-            AppError::NotFound
-        });
-    }
+    let (list, access) = lists::editable(&state.db, user.id, list_id).await?;
     Ok((list, access, user))
 }
 
@@ -43,34 +34,16 @@ pub struct ListForm {
     families: Vec<i64>,
 }
 
-struct CleanList {
-    title: String,
-    recipient_name: Option<String>,
-    description: Option<String>,
-    event_date: Option<String>,
-    show_claims_to_owner: bool,
-}
-
-fn validate_list(f: &ListForm) -> Result<CleanList, String> {
-    let title = f.title.trim().to_string();
-    if title.is_empty() || title.chars().count() > 100 {
-        return Err("Give the list a name (up to 100 characters).".into());
-    }
-    let event_date = util::non_empty(f.event_date.as_deref());
-    if let Some(d) = &event_date {
-        if util::parse_date(d).is_none() {
-            return Err("The event date should look like 2026-12-25.".into());
+impl ListForm {
+    fn input(&self) -> ListInput {
+        ListInput {
+            title: self.title.clone(),
+            recipient_name: self.recipient_name.clone(),
+            description: self.description.clone(),
+            event_date: self.event_date.clone(),
+            show_claims_to_owner: self.show_claims_to_owner.is_some(),
         }
     }
-    Ok(CleanList {
-        title,
-        recipient_name: util::non_empty(f.recipient_name.as_deref())
-            .map(|s| s.chars().take(60).collect()),
-        description: util::non_empty(f.description.as_deref())
-            .map(|s| s.chars().take(2000).collect()),
-        event_date,
-        show_claims_to_owner: f.show_claims_to_owner.is_some(),
-    })
 }
 
 pub async fn new_list_page(State(state): State<AppState>, ctx: Ctx) -> AppResult<Response> {
@@ -99,11 +72,15 @@ pub async fn create_list(
     ctx: Ctx,
     axum_extra::extract::Form(f): axum_extra::extract::Form<ListForm>,
 ) -> AppResult<Response> {
-    let user = ctx.require_user()?.clone();
-    let clean = match validate_list(&f) {
-        Ok(c) => c,
-        Err(msg) => {
-            let families = db::families_for_user(&state.db, user.id)
+    let actor = ctx.actor()?;
+    match lists::create(&state.db, &actor, f.input(), &f.families).await {
+        Ok(id) => Ok(redirect_flash(
+            &format!("/lists/{id}"),
+            "ok",
+            "List created. Add your first wish!",
+        )),
+        Err(AppError::BadRequest(msg)) => {
+            let families = db::families_for_user(&state.db, actor.id())
                 .await?
                 .into_iter()
                 .map(|fam| {
@@ -111,7 +88,7 @@ pub async fn create_list(
                     (fam, on)
                 })
                 .collect();
-            return render(ListFormPage {
+            render(ListFormPage {
                 ctx,
                 list: None,
                 title: f.title.clone(),
@@ -122,66 +99,10 @@ pub async fn create_list(
                 can_set_claims: true,
                 families,
                 error: Some(msg),
-            });
-        }
-    };
-    let mut tx = state.db.begin().await?;
-    // The limit is checked in the insert itself, so two at once can't both get past it.
-    let id: Option<i64> = sqlx::query_scalar(&format!(
-        "INSERT INTO wishlists (owner_id, title, recipient_name, description, event_date, show_claims_to_owner)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE {}
-         RETURNING id",
-        db::owner_has_room("?1")
-    ))
-    .bind(user.id)
-    .bind(&clean.title)
-    .bind(&clean.recipient_name)
-    .bind(&clean.description)
-    .bind(&clean.event_date)
-    .bind(clean.show_claims_to_owner)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(id) = id else {
-        drop(tx);
-        let families = db::families_for_user(&state.db, user.id)
-            .await?
-            .into_iter()
-            .map(|fam| {
-                let on = f.families.contains(&fam.id);
-                (fam, on)
             })
-            .collect();
-        return render(ListFormPage {
-            ctx,
-            list: None,
-            title: f.title.clone(),
-            recipient_name: f.recipient_name.clone().unwrap_or_default(),
-            description: f.description.clone().unwrap_or_default(),
-            event_date: f.event_date.clone().unwrap_or_default(),
-            show_claims_to_owner: f.show_claims_to_owner.is_some(),
-            can_set_claims: true,
-            families,
-            error: Some(db::too_many_lists_message("You")),
-        });
-    };
-    for fam in &f.families {
-        // Only families the creator belongs to.
-        sqlx::query(
-            "INSERT OR IGNORE INTO wishlist_families (wishlist_id, family_id)
-             SELECT ?, family_id FROM family_members WHERE family_id = ? AND user_id = ?",
-        )
-        .bind(id)
-        .bind(fam)
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
+        }
+        Err(e) => Err(e),
     }
-    tx.commit().await?;
-    Ok(redirect_flash(
-        &format!("/lists/{id}"),
-        "ok",
-        "List created. Add your first wish!",
-    ))
 }
 
 pub async fn edit_list_page(
@@ -210,47 +131,30 @@ pub async fn update_list(
     Path(id): Path<i64>,
     axum_extra::extract::Form(f): axum_extra::extract::Form<ListForm>,
 ) -> AppResult<Response> {
-    let (list, access, _) = editable_list(&state, &ctx, id).await?;
-    let is_owner = access == Access::Owner;
-    let clean = match validate_list(&f) {
-        Ok(c) => c,
-        Err(msg) => {
-            return render(ListFormPage {
+    let actor = ctx.actor()?;
+    match lists::update(&state.db, &actor, id, f.input()).await {
+        Ok(_) => Ok(redirect_flash(
+            &format!("/lists/{id}"),
+            "ok",
+            "List updated.",
+        )),
+        Err(AppError::BadRequest(msg)) => {
+            let (list, access, _) = editable_list(&state, &ctx, id).await?;
+            render(ListFormPage {
                 ctx,
                 title: f.title.clone(),
                 recipient_name: f.recipient_name.clone().unwrap_or_default(),
                 description: f.description.clone().unwrap_or_default(),
                 event_date: f.event_date.clone().unwrap_or_default(),
                 show_claims_to_owner: f.show_claims_to_owner.is_some(),
-                can_set_claims: is_owner,
+                can_set_claims: access == Access::Owner,
                 list: Some(list),
                 families: vec![],
                 error: Some(msg),
             })
         }
-    };
-    sqlx::query(
-        "UPDATE wishlists SET title = ?, recipient_name = ?, description = ?, event_date = ?, show_claims_to_owner = ?,
-                updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(&clean.title)
-    .bind(&clean.recipient_name)
-    .bind(&clean.description)
-    .bind(&clean.event_date)
-    // "Show me what's been reserved" is the owner's own choice; co-managers have their own.
-    .bind(if is_owner {
-        clean.show_claims_to_owner
-    } else {
-        list.show_claims_to_owner
-    })
-    .bind(id)
-    .execute(&state.db)
-    .await?;
-    Ok(redirect_flash(
-        &format!("/lists/{id}"),
-        "ok",
-        "List updated.",
-    ))
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn delete_list(
@@ -258,16 +162,7 @@ pub async fn delete_list(
     ctx: Ctx,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let (list, access, _) = editable_list(&state, &ctx, id).await?;
-    if access != Access::Owner {
-        return Err(AppError::Forbidden);
-    }
-    sqlx::query("DELETE FROM wishlists WHERE id = ?")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    // Deleting the list deleted its wishes; this deletes their pictures.
-    state.image_jobs.wake();
+    let list = lists::delete(&state, &ctx.actor()?, id).await?;
     Ok(redirect_flash(
         "/",
         "ok",
@@ -280,41 +175,19 @@ pub async fn toggle_archive(
     ctx: Ctx,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let (list, _, user) = editable_list(&state, &ctx, id).await?;
-    if list.archived {
-        // Restoring counts against the owner's active lists.
-        let restored = sqlx::query(&format!(
-            "UPDATE wishlists SET archived = 0 WHERE id = ? AND {}",
-            db::owner_has_room("wishlists.owner_id")
-        ))
-        .bind(id)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
-        if restored == 0 {
-            let whose = if list.owner_id == user.id {
-                "You".to_string()
-            } else {
-                "This list's owner".to_string()
-            };
-            return Ok(redirect_flash(
-                &format!("/lists/{id}"),
-                "error",
-                &db::too_many_lists_message(&whose),
-            ));
-        }
-    } else {
-        sqlx::query("UPDATE wishlists SET archived = 1 WHERE id = ?")
-            .bind(id)
-            .execute(&state.db)
-            .await?;
+    let (list, _, _) = editable_list(&state, &ctx, id).await?;
+    let back = format!("/lists/{id}");
+    match lists::set_archived(&state.db, &ctx.actor()?, id, !list.archived).await {
+        Ok(()) => {}
+        Err(AppError::BadRequest(msg)) => return Ok(redirect_flash(&back, "error", &msg)),
+        Err(e) => return Err(e),
     }
     let msg = if list.archived {
         "List restored."
     } else {
         "List archived. Family members won't see it until you restore it."
     };
-    Ok(redirect_flash(&format!("/lists/{id}"), "ok", msg))
+    Ok(redirect_flash(&back, "ok", msg))
 }
 
 // ---------------------------------------------------------------- viewing
@@ -355,14 +228,7 @@ pub async fn public_list(
     Path(token): Path<String>,
     Query(q): Query<ViewQuery>,
 ) -> AppResult<Response> {
-    let list: Wishlist = sqlx::query_as(&format!(
-        "SELECT {} FROM wishlists WHERE public_token = ? AND archived = 0",
-        db::WISHLIST_COLS
-    ))
-    .bind(&token)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(AppError::NotFound)?;
+    let list = lists::by_public_token(&state.db, &token).await?;
     let access = db::list_access(&state.db, &list, ctx.user.as_ref().map(|u| u.id)).await?;
     let guest = auth::read_cookie(&headers, auth::GUEST_COOKIE);
     let page = build_list_page(&state, ctx, list, access, true, guest, q.sort).await?;
@@ -378,137 +244,42 @@ pub async fn build_list_page(
     guest_token: Option<String>,
     sort: Option<String>,
 ) -> AppResult<ListPage> {
-    let me = ctx.user.as_ref().map(|u| u.id);
-    let is_editor = access.can_edit();
-    // The owner and co-managers each choose whether they see reservations (a parent running a
-    // child's list does; the child, as a co-manager, doesn't).
-    let mut claims_visible = db::sees_claims(&state.db, &list, access, me).await?;
-    // An admin acting as someone sees what they see, except the admin's own surprises.
-    if let Some(admin) = ctx.acting_admin() {
-        if db::claims_hidden_from(&state.db, list.id, admin.id).await? {
-            claims_visible = false;
-        }
-    }
-    let secret_reservations = db::has_secret_reservations(&state.db, &list).await?;
-    let claim_names_visible = claims_visible && (access != Access::None);
-    let can_claim = claims_visible && (me.is_some() || public_view);
-
-    let mut items = db::items_for_list(&state.db, list.id).await?;
-    let mut claims = db::claims_for_list(&state.db, list.id).await?;
-    if !claims_visible {
-        // Editors only learn about a gift once its giver's reveal month arrives.
-        claims.retain(db::Claim::is_revealed);
-        for it in &mut items {
-            it.claimed_qty = claims
-                .iter()
-                .filter(|c| c.item_id == it.id)
-                .map(|c| c.quantity)
-                .sum();
-        }
-    }
-    let sort = sort.unwrap_or_else(|| "priority".into());
-    match sort.as_str() {
-        "price" => items.sort_by_key(|i| {
-            (
-                i.received,
-                i.price_cents.is_none(),
-                i.price_cents.unwrap_or(0),
-            )
-        }),
-        "price_desc" => items.sort_by_key(|i| {
-            (
-                i.received,
-                i.price_cents.is_none(),
-                -i.price_cents.unwrap_or(0),
-            )
-        }),
-        "newest" => items.sort_by_key(|i| (i.received, -i.id)),
-        _ => {}
-    }
-
-    let mut active = Vec::new();
-    let mut taken = Vec::new();
-    let mut received = Vec::new();
-    for item in items {
-        let item_claims: Vec<_> = claims
-            .iter()
-            .filter(|c| c.item_id == item.id)
-            .cloned()
-            .collect();
-        let my_claim = item_claims
-            .iter()
-            .find(|c| match (me, c.user_id, &guest_token, &c.guest_token) {
-                (Some(me), Some(uid), _, _) => me == uid,
-                (None, None, Some(g), Some(cg)) => g == cg,
-                _ => false,
-            })
-            .cloned();
-        let view = ItemView {
-            item,
-            claims: item_claims,
-            my_claim,
-        };
-        if view.item.received {
-            received.push(view);
-        } else if claims_visible && view.item.fully_claimed() {
-            // Gift-givers see nothing left to get on these, so they sink below the open wishes.
-            taken.push(view);
-        } else {
-            active.push(view);
-        }
-    }
-
-    let owner_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = ?")
-        .bind(list.owner_id)
-        .fetch_one(&state.db)
-        .await?;
-    let family_names: Vec<String> = if is_editor {
-        sqlx::query_scalar(
-            "SELECT f.name FROM wishlist_families wf JOIN families f ON f.id = wf.family_id WHERE wf.wishlist_id = ? ORDER BY f.name",
-        )
-        .bind(list.id)
-        .fetch_all(&state.db)
-        .await?
-    } else {
-        vec![]
+    let viewer = Viewer {
+        user_id: ctx.user.as_ref().map(|u| u.id),
+        acting_admin: ctx.acting_admin().map(|a| a.id),
+        guest_token,
     };
-    let public_url = list
+    let sort = Sort::parse(sort.as_deref().unwrap_or(""));
+    let view = lists::view(&state.db, &viewer, list, access, public_view, sort).await?;
+    let public_url = view
+        .list
         .public_token
         .as_ref()
         .map(|t| state.absolute(&ctx.base_url, &format!("/p/{t}")));
     // Signed-in visitors can save wishes they like to one of their own lists.
-    let my_lists = match me {
-        Some(uid) if !is_editor => crate::routes::items::other_lists(state, uid, list.id).await?,
+    let my_lists = match viewer.user_id {
+        Some(uid) if !access.can_edit() => items::other_lists(&state.db, uid, view.list.id).await?,
         _ => vec![],
     };
-    let guest_name = String::new();
-    // Suggest the month after the occasion, e.g. January for Christmas, if it's not too soon.
-    let default_reveal = list
-        .event_date
-        .as_deref()
-        .and_then(util::parse_date)
-        .filter(|d| *d >= util::today())
-        .map(util::next_month)
-        .filter(|d| *d >= util::earliest_reveal_month());
     Ok(ListPage {
-        reveal_options: month_options(default_reveal),
-        secret_reservations,
-        owner_name,
-        is_editor,
+        reveal_options: month_options(view.default_reveal),
+        secret_reservations: view.secret_reservations,
+        owner_name: view.owner_name,
+        is_editor: access.can_edit(),
         is_owner: access == Access::Owner,
         public_view,
-        claims_visible,
-        claim_names_visible,
-        can_claim,
-        items: active,
-        taken,
-        received,
-        family_names,
+        claims_visible: view.claims_visible,
+        claim_names_visible: view.claim_names_visible,
+        can_claim: view.can_claim,
+        items: view.items,
+        taken: view.taken,
+        received: view.received,
+        family_names: view.family_names,
         public_url,
-        guest_name,
+        guest_name: String::new(),
         my_lists,
-        sort,
-        list,
+        sort: sort.as_str().to_string(),
+        list: view.list,
         ctx,
     })
 }
@@ -586,29 +357,7 @@ pub async fn update_families(
     Path(id): Path<i64>,
     axum_extra::extract::Form(f): axum_extra::extract::Form<FamiliesForm>,
 ) -> AppResult<Response> {
-    let (_, _, user) = editable_list(&state, &ctx, id).await?;
-    let mut tx = state.db.begin().await?;
-    // Only touch families this editor belongs to; others (shared by a co-manager) stay as they are.
-    sqlx::query(
-        "DELETE FROM wishlist_families WHERE wishlist_id = ?
-            AND family_id IN (SELECT family_id FROM family_members WHERE user_id = ?)",
-    )
-    .bind(id)
-    .bind(user.id)
-    .execute(&mut *tx)
-    .await?;
-    for fam in &f.families {
-        sqlx::query(
-            "INSERT OR IGNORE INTO wishlist_families (wishlist_id, family_id)
-             SELECT ?, family_id FROM family_members WHERE family_id = ? AND user_id = ?",
-        )
-        .bind(id)
-        .bind(fam)
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    lists::set_families(&state.db, &ctx.actor()?, id, &f.families).await?;
     Ok(redirect_flash(
         &format!("/lists/{id}/share"),
         "ok",
@@ -627,24 +376,19 @@ pub async fn update_public_link(
     Path(id): Path<i64>,
     Form(f): Form<PublicForm>,
 ) -> AppResult<Response> {
-    editable_list(&state, &ctx, id).await?;
-    let (token, msg) = match f.action.as_str() {
-        "enable" | "regenerate" => (
-            Some(util::random_token(18)),
-            if f.action == "enable" {
-                "Public link created. Anyone with the link can view this list."
-            } else {
-                "New link created. The old link no longer works."
-            },
+    let (link, msg) = match f.action.as_str() {
+        "enable" => (
+            PublicLink::On,
+            "Public link created. Anyone with the link can view this list.",
         ),
-        "disable" => (None, "Public link turned off."),
+        "regenerate" => (
+            PublicLink::Regenerate,
+            "New link created. The old link no longer works.",
+        ),
+        "disable" => (PublicLink::Off, "Public link turned off."),
         _ => return Err(AppError::BadRequest("Unknown action".into())),
     };
-    sqlx::query("UPDATE wishlists SET public_token = ? WHERE id = ?")
-        .bind(token)
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    lists::set_public_link(&state.db, &ctx.actor()?, id, link).await?;
     Ok(redirect_flash(&format!("/lists/{id}/share"), "ok", msg))
 }
 

@@ -7,6 +7,7 @@ pub mod error;
 pub mod images;
 pub mod importer;
 pub mod routes;
+pub mod service;
 pub mod storage;
 pub mod templates;
 pub mod util;

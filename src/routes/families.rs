@@ -7,6 +7,7 @@ use crate::auth::redirect_flash;
 use crate::db::{self, FamilySummary};
 use crate::error::{AppError, AppResult};
 use crate::templates::{render, Ctx, FamiliesPage, FamilyPage, InviteView, JoinPage};
+use crate::service::families;
 use crate::util;
 use crate::AppState;
 
@@ -31,56 +32,28 @@ pub async fn create_family(
     ctx: Ctx,
     Form(f): Form<FamilyForm>,
 ) -> AppResult<Response> {
-    let user = ctx.require_user()?.clone();
-    let name = f.name.trim();
-    if name.is_empty() || name.chars().count() > 80 {
-        let families = db::families_for_user(&state.db, user.id).await?;
-        return render(FamiliesPage {
-            ctx,
-            families,
-            error: Some("Give the family a name (up to 80 characters).".into()),
-        });
+    let actor = ctx.actor()?;
+    match families::create(&state.db, &actor, &f.name, f.description.as_deref()).await {
+        Ok(id) => Ok(redirect_flash(
+            &format!("/families/{id}"),
+            "ok",
+            "Family created. Make an invite link to bring everyone in.",
+        )),
+        Err(AppError::BadRequest(msg)) => {
+            let families = db::families_for_user(&state.db, actor.id()).await?;
+            render(FamiliesPage {
+                ctx,
+                families,
+                error: Some(msg),
+            })
+        }
+        Err(e) => Err(e),
     }
-    let mut tx = state.db.begin().await?;
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO families (name, description, created_by) VALUES (?, ?, ?) RETURNING id",
-    )
-    .bind(name)
-    .bind(util::non_empty(f.description.as_deref()))
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    sqlx::query("INSERT INTO family_members (family_id, user_id, role) VALUES (?, ?, 'owner')")
-        .bind(id)
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(redirect_flash(
-        &format!("/families/{id}"),
-        "ok",
-        "Family created. Make an invite link to bring everyone in.",
-    ))
 }
 
 /// The family summary for a member, or 404 for non-members.
 async fn member_family(state: &AppState, family_id: i64, user_id: i64) -> AppResult<FamilySummary> {
-    db::families_for_user(&state.db, user_id)
-        .await?
-        .into_iter()
-        .find(|f| f.id == family_id)
-        .ok_or(AppError::NotFound)
-}
-
-#[derive(sqlx::FromRow)]
-struct InviteRow {
-    id: i64,
-    token: String,
-    created_by: i64,
-    created_by_name: String,
-    expires_at: Option<String>,
-    uses: i64,
-    max_uses: Option<i64>,
+    families::member_family(&state.db, family_id, user_id).await
 }
 
 pub async fn family_page(
@@ -92,17 +65,7 @@ pub async fn family_page(
     let family = member_family(&state, id, user.id).await?;
     let members = db::family_members(&state.db, id).await?;
     let lists = db::lists_in_family(&state.db, id).await?;
-    let invites: Vec<InviteRow> = sqlx::query_as(
-        "SELECT i.id, i.token, i.created_by, u.display_name AS created_by_name, i.expires_at, i.uses, i.max_uses
-           FROM family_invites i JOIN users u ON u.id = i.created_by
-          WHERE i.family_id = ? AND i.revoked = 0
-            AND (i.expires_at IS NULL OR i.expires_at > datetime('now'))
-            AND (i.max_uses IS NULL OR i.uses < i.max_uses)
-          ORDER BY i.id DESC",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await?;
+    let invites = families::open_invites(&state.db, id).await?;
     let invites = invites
         .into_iter()
         .map(|i| InviteView {
@@ -173,22 +136,7 @@ pub async fn create_invite(
     Path(id): Path<i64>,
     Form(f): Form<InviteForm>,
 ) -> AppResult<Response> {
-    let user = ctx.require_user()?.clone();
-    member_family(&state, id, user.id).await?;
-    let expires = f.expires_days.filter(|d| *d > 0).map(|d| d.min(365));
-    let max_uses = f.max_uses.filter(|m| *m > 0);
-    sqlx::query(
-        "INSERT INTO family_invites (family_id, token, created_by, expires_at, max_uses)
-         VALUES (?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', '+' || ? || ' days') END, ?)",
-    )
-    .bind(id)
-    .bind(util::random_token(18))
-    .bind(user.id)
-    .bind(expires)
-    .bind(expires)
-    .bind(max_uses)
-    .execute(&state.db)
-    .await?;
+    families::create_invite(&state.db, &ctx.actor()?, id, f.expires_days, f.max_uses).await?;
     Ok(redirect_flash(
         &format!("/families/{id}#invites"),
         "ok",
@@ -319,33 +267,12 @@ pub async fn delete_family(
 
 // ---------------------------------------------------------------- joining
 
-#[derive(sqlx::FromRow)]
-struct InviteInfo {
-    id: i64,
-    family_id: i64,
-    family_name: String,
-    inviter_name: String,
-}
-
-async fn valid_invite(state: &AppState, token: &str) -> AppResult<Option<InviteInfo>> {
-    Ok(sqlx::query_as(
-        "SELECT i.id, i.family_id, f.name AS family_name, u.display_name AS inviter_name
-           FROM family_invites i JOIN families f ON f.id = i.family_id JOIN users u ON u.id = i.created_by
-          WHERE i.token = ? AND i.revoked = 0
-            AND (i.expires_at IS NULL OR i.expires_at > datetime('now'))
-            AND (i.max_uses IS NULL OR i.uses < i.max_uses)",
-    )
-    .bind(token)
-    .fetch_optional(&state.db)
-    .await?)
-}
-
 pub async fn join_page(
     State(state): State<AppState>,
     ctx: Ctx,
     Path(token): Path<String>,
 ) -> AppResult<Response> {
-    let Some(invite) = valid_invite(&state, &token).await? else {
+    let Some(invite) = families::valid_invite(&state.db, &token).await? else {
         return Err(AppError::BadRequest(
             "This invite link has expired or was turned off. Ask whoever sent it for a new one."
                 .into(),
@@ -385,26 +312,7 @@ pub async fn join(
         ))
         .into_response());
     };
-    let Some(invite) = valid_invite(&state, &token).await? else {
-        return Err(AppError::BadRequest(
-            "This invite link has expired or was turned off.".into(),
-        ));
-    };
-    let mut tx = state.db.begin().await?;
-    let res = sqlx::query(
-        "INSERT OR IGNORE INTO family_members (family_id, user_id, role) VALUES (?, ?, 'member')",
-    )
-    .bind(invite.family_id)
-    .bind(user.id)
-    .execute(&mut *tx)
-    .await?;
-    if res.rows_affected() > 0 {
-        sqlx::query("UPDATE family_invites SET uses = uses + 1 WHERE id = ?")
-            .bind(invite.id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
+    let invite = families::join(&state.db, &crate::service::Actor::new(user), &token).await?;
     Ok(redirect_flash(
         &format!("/families/{}", invite.family_id),
         "ok",
