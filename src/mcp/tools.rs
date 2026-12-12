@@ -424,7 +424,8 @@ impl Wishful {
         let view = lists::view_for(&self.state.db, &c.actor, a.list_id, sort)
             .await
             .map_err(|e| fail(e, "list", ""))?;
-        let out = ListOut::from(&view, &c.links, a.include_received);
+        let mut out = ListOut::from(&view, &c.links, a.include_received);
+        out.reserving.you_can_reserve &= c.can_write;
         ok(out.markdown(view.received.len()), &out)
     }
 
@@ -440,7 +441,8 @@ impl Wishful {
         let list = reservations::shopping_list(&self.state.db, &c.actor)
             .await
             .map_err(|e| fail(e, "account", ""))?;
-        let out = ShoppingListOut::from(&list, &c.links);
+        let mut out = ShoppingListOut::from(&list, &c.links);
+        out.can_mark_bought = c.can_write;
         ok(out.markdown(), &out)
     }
 

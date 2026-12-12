@@ -186,7 +186,19 @@ pub async fn reserve(
             return Err(AppError::Forbidden);
         }
     }
-    let reveal_on = reveal_choice(db, &list, reveal_month).await?;
+    // Changing how many of something you've already reserved keeps its reveal month unless a new
+    // one is given.
+    let already: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM claims WHERE item_id = ? AND user_id = ?)")
+            .bind(item_id)
+            .bind(actor.id())
+            .fetch_one(db)
+            .await?;
+    let reveal_on = if already && util::non_empty(reveal_month).is_none() {
+        None
+    } else {
+        reveal_choice(db, &list, reveal_month).await?
+    };
     let reserved = insert_claim(
         db,
         item_id,

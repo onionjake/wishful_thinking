@@ -320,7 +320,7 @@ impl WishOut {
 /// What a gift-giver needs to reserve on this list.
 #[derive(Serialize, JsonSchema)]
 pub struct ReservingOut {
-    /// Whether you can reserve wishes here.
+    /// Whether you can reserve wishes here (never on a connection that can only look).
     pub you_can_reserve: bool,
     /// The list is a surprise for someone managing it, so reserve_wish needs a reveal_month:
     /// the month from which they may see who gave what.
@@ -569,6 +569,8 @@ impl ReservationOut {
 pub struct ShoppingListOut {
     pub to_buy: Vec<ReservationOut>,
     pub bought: Vec<ReservationOut>,
+    /// Whether this connection may mark gifts bought (false when it can only look).
+    pub can_mark_bought: bool,
     /// What's still to buy comes to, e.g. "$120.00 + €30.00".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still_to_spend: Option<String>,
@@ -577,6 +579,7 @@ pub struct ShoppingListOut {
 impl ShoppingListOut {
     pub fn from(list: &ShoppingList, links: &Links) -> Self {
         ShoppingListOut {
+            can_mark_bought: true,
             to_buy: list.to_buy.iter().map(|r| ReservationOut::from(r, links)).collect(),
             bought: list
                 .purchased

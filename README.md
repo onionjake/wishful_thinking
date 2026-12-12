@@ -30,6 +30,9 @@ Wish lists for the whole family, written in Rust with SQLite.
   *Copy to one of my own lists* (in a wish's ⋯ menu) to save something you spot on someone else's list,
   sorting, archiving, dark mode, and a mobile layout. It can be installed as an app
   (*Add to Home Screen* on phones, *Install* in desktop Chrome/Edge); it still needs a connection to work.
+- **Use it from an AI agent.** An MCP server at `/mcp` lets Claude, ChatGPT, IDE agents and the like read
+  and change your lists, reserve gifts and keep the shopping list, with the same surprise-keeping rules
+  as the web pages (see *MCP server* below).
 
 ## Running
 
@@ -90,7 +93,7 @@ as someone at the time; they're back to being themselves even if the flag is lat
 |---|---|---|
 | `WT_BIND` | `127.0.0.1:3000` | Listen address |
 | `WT_DATABASE_URL` | `sqlite://wishful.db` | SQLite database |
-| `WT_BASE_URL` | from `Host` header | Absolute URL used in invite and public links, e.g. `https://wishes.example.com` |
+| `WT_BASE_URL` | from `Host` header | Absolute URL used in invite and public links, e.g. `https://wishes.example.com`. Needed for the MCP server on a deployed site: `/mcp` only answers requests for this host (and loopback) |
 | `WT_SECURE_COOKIES` | off | Set to `1` when serving over HTTPS |
 | `WT_LLM_PROVIDER` | `anthropic` if `ANTHROPIC_API_KEY` is set, otherwise none | `anthropic`, `openai` or `none` |
 | `WT_LLM_MODEL` | `claude-opus-5-5` for Anthropic | Model name |
@@ -205,6 +208,37 @@ Google Cloud Storage and Azure backends. To move to one, enable its feature in `
 and copy the existing `storage/` directory into the bucket. No other code changes are needed.
 Back up `storage/` together with the database.
 
+## MCP server
+
+People who use AI agents can connect them to Wishful Thinking over the
+[Model Context Protocol](https://modelcontextprotocol.io). The address is shown on the Account page,
+under *Use your lists from an AI assistant*: `https://<your site>/mcp`. Add it to the agent as a remote (HTTP) MCP server; the
+agent opens a sign-in page where the person picks *Read and change* or *Only look* and connects.
+Connected apps are listed on the Account page and can be disconnected there.
+
+- **Transport.** Streamable HTTP via the official Rust SDK ([`rmcp`](https://crates.io/crates/rmcp)),
+  stateless. It speaks the 2026-07-28 protocol and still answers clients that `initialize`.
+- **Sign-in.** A small OAuth 2.1 authorization server built in (`src/oauth`): protected-resource and
+  authorization-server metadata, dynamic client registration and client ID metadata documents, PKCE
+  (S256 only), resource indicators, rotating refresh tokens and revocation. Access tokens last an hour,
+  refresh tokens 90 days; both are stored as SHA-256 hashes. Scopes are `wishlists:read` and
+  `wishlists:write`.
+- **Tools.** `get_overview`, `view_list`, `get_shopping_list`, `search_gift_history`, `get_family` and
+  `look_up_product` only read. The rest create, change, share, reserve, import and so on. Every tool
+  states all four hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), returns
+  structured content with an output schema plus a short Markdown summary, and reports mistakes the
+  agent can fix as tool errors. A read-only connection is only offered the read-only tools. Tools that
+  delete or cancel are marked destructive, and their metadata asks hosts not to let the interactive
+  view call them (hosts enforce that, not this server).
+- **Interactive view.** For hosts that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps),
+  `view_list` and `get_shopping_list` come with a view (`ui://wishful-thinking/wishes-v1.html`, in
+  `src/mcp/app.html`) where the person can reserve a wish or tick off what they've bought without
+  typing. The controls only appear when the host passes tool calls on and the connection may change
+  things.
+- **Surprises stay surprises.** Tools go through the same service layer (`src/service`) as the web
+  pages, so an agent acting for a list's recipient never learns what's been reserved before the
+  reveal month. Asking about someone else's reservation gives the same answer whether it exists or not.
+
 ## Security notes
 
 - Passwords are hashed with Argon2. Session tokens are 256-bit random and stored as SHA-256 hashes.
@@ -225,6 +259,12 @@ Back up `storage/` together with the database.
 - `/images/…` needs no sign-in: these are product photos, and public lists show them to anyone.
   Their addresses are content hashes, so someone who already has a picture's exact bytes could
   check whether it's stored here, but not which list or person it belongs to.
+- MCP: tokens are only accepted at `/mcp` and only for this server (the `resource` parameter is
+  checked). Changing or resetting a password, and an admin's *Sign out everywhere*, disconnect every
+  app. The consent page can't be framed and is refused while an admin is acting as someone else. The
+  interactive view only puts text on the page as text, follows only http(s) links, and loads pictures
+  only from this site. List contents are written by other people, so the server's instructions tell
+  agents to treat them as data, not instructions.
 - Reservation details are filtered on the server. A list owner's page never contains who reserved what
   unless the list opts in or the giver's chosen reveal month has arrived.
 

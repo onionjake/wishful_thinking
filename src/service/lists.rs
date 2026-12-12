@@ -129,7 +129,7 @@ pub async fn update(db: &Db, actor: &Actor, list_id: i64, input: ListInput) -> A
     .bind(list_id)
     .execute(db)
     .await?;
-    Ok(db::get_list(db, list_id).await?.ok_or(AppError::NotFound)?)
+    db::get_list(db, list_id).await?.ok_or(AppError::NotFound)
 }
 
 /// An admin acting as someone mustn't use that to see reservations meant to surprise the admin.

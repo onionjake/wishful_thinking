@@ -234,6 +234,7 @@ async fn the_app_view_is_served_as_an_mcp_app() {
         .await;
     let contents = &read["result"]["contents"][0];
     assert_eq!(contents["mimeType"], "text/html;profile=mcp-app");
+    assert!(contents["text"].as_str().unwrap().contains("<html"));
 }
 
 /// Maya's list is a surprise for her. Grandma reserves from it. Nothing Maya's agent can call
@@ -695,4 +696,46 @@ async fn tokens_are_only_for_this_server() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = web.get(&format!("{base}&resource=https://other.example/mcp")).await;
     assert_eq!(query_param(&r.location.unwrap(), "error").as_deref(), Some("invalid_target"));
+}
+
+/// What the interactive view does: change how many you're getting without picking the reveal
+/// month again, and offer no buttons on a connection that can only look.
+#[tokio::test]
+async fn the_view_can_change_a_reservation_and_read_only_views_cant() {
+    let (state, app) = setup().await;
+    let maya_id = user(&state, "Maya").await;
+    let gran_id = user(&state, "Grandma").await;
+    let maya = connect(&state, &app, maya_id, oauth::ALL_SCOPES).await;
+    let gran = connect(&state, &app, gran_id, oauth::ALL_SCOPES).await;
+    let fam = maya.ok("create_family", json!({"name": "Smiths"})).await["family_id"].clone();
+    let url = maya.ok("create_family_invite", json!({"family_id": fam})).await["url"].clone();
+    gran.ok("join_family", json!({"invite": url})).await;
+    let list = maya
+        .ok("create_list", json!({"title": "Maya's list", "share_with_family_ids": [fam]}))
+        .await["list_id"]
+        .clone();
+    let socks = maya.ok("add_wish", json!({"list_id": list, "title": "Socks", "quantity": 3})).await["wish_id"].clone();
+    let view = gran.ok("view_list", json!({"list_id": list})).await;
+    assert_eq!(view["reserving"]["reveal_month_required"], true);
+    assert_eq!(view["reserving"]["you_can_reserve"], true);
+    let month = view["reserving"]["earliest_reveal_month"].as_str().unwrap().to_string();
+    gran.ok("reserve_wish", json!({"wish_id": socks, "reveal_month": month})).await;
+    let before = gran.ok("get_shopping_list", json!({})).await["to_buy"][0]["reveal_month"].clone();
+    assert!(before.is_string(), "{before}");
+    // Changing the quantity keeps the month.
+    let changed = gran.ok("reserve_wish", json!({"wish_id": socks, "quantity": 2})).await;
+    assert!(changed["reservation_id"].is_number(), "{changed}");
+    let shopping = gran.ok("get_shopping_list", json!({})).await;
+    assert_eq!(shopping["to_buy"][0]["quantity"], 2);
+    assert_eq!(shopping["to_buy"][0]["reveal_month"], before);
+    assert_eq!(shopping["can_mark_bought"], true);
+    // A new reservation still needs one.
+    let gloves = maya.ok("add_wish", json!({"list_id": list, "title": "Gloves"})).await["wish_id"].clone();
+    gran.err("reserve_wish", json!({"wish_id": gloves})).await;
+    // Look-only.
+    let peek = connect(&state, &app, gran_id, oauth::SCOPE_READ).await;
+    let view = peek.ok("view_list", json!({"list_id": list})).await;
+    assert_eq!(view["reserving"]["you_can_reserve"], false);
+    let shopping = peek.ok("get_shopping_list", json!({})).await;
+    assert_eq!(shopping["can_mark_bought"], false);
 }

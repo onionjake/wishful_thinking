@@ -1,1 +1,388 @@
-<!doctype html><title>Wishes</title><p>Loading…</p>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wishful Thinking</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, light-dark(#fff, #1b1b1b));
+    --bg2: var(--color-background-secondary, light-dark(#f5f3ef, #262626));
+    --fg: var(--color-text-primary, light-dark(#1d1d1d, #f2f2f2));
+    --fg2: var(--color-text-secondary, light-dark(#5d5d5d, #b5b5b5));
+    --line: var(--color-border-primary, light-dark(#e2ded6, #3a3a3a));
+    --accent: light-dark(#b4462f, #f08a6e);
+    --ok: var(--color-text-success, light-dark(#2f7a3d, #7fd08c));
+    --warn: var(--color-text-danger, light-dark(#a3261b, #ff8f85));
+    --radius: var(--border-radius-md, 10px);
+    font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+    font-size: var(--font-text-md-size, 15px);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px; background: var(--bg); color: var(--fg); line-height: 1.4; }
+  h1 { font-size: 1.2em; margin: 0 0 2px; }
+  h2 { font-size: 1em; margin: 16px 0 6px; color: var(--fg2); font-weight: 600; }
+  .sub { color: var(--fg2); font-size: .9em; }
+  .note { background: var(--bg2); border-radius: var(--radius); padding: 8px 10px; margin: 10px 0; font-size: .9em; }
+  ul.cards { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+  .card { display: flex; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius); align-items: flex-start; }
+  .card.done { opacity: .6; }
+  .pic { width: 56px; height: 56px; flex: none; border-radius: 8px; background: var(--bg2); object-fit: cover; display: grid; place-items: center; color: var(--fg2); font-size: 22px; }
+  .main { flex: 1; min-width: 0; }
+  .title { font-weight: 600; overflow-wrap: anywhere; }
+  a.title { color: inherit; text-decoration: underline; text-decoration-color: var(--line); cursor: pointer; }
+  .meta { color: var(--fg2); font-size: .88em; margin-top: 2px; overflow-wrap: anywhere; }
+  .notes { font-size: .9em; margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tag { display: inline-block; font-size: .78em; padding: 1px 7px; border-radius: 99px; background: var(--bg2); margin-right: 4px; }
+  .tag.ok { color: var(--ok); }
+  .tag.hi { color: var(--accent); }
+  .actions { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; font-size: .9em; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: light-dark(#fff, #1b1b1b); cursor: pointer; }
+  button.quiet { background: transparent; color: var(--fg); border-color: var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=month], input[type=number] { font: inherit; font-size: .9em; padding: 3px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+  input[type=number] { width: 4.5em; }
+  label.check { display: flex; gap: 6px; align-items: center; font-size: .9em; cursor: pointer; }
+  .err { color: var(--warn); font-size: .9em; margin-top: 6px; }
+  .empty { color: var(--fg2); padding: 12px 0; }
+  .total { font-weight: 600; }
+</style>
+</head>
+<body>
+<main id="root"><p class="empty">Loading…</p></main>
+<script>
+"use strict";
+// The view for view_list and get_shopping_list. It talks to the host over postMessage
+// (JSON-RPC, MCP Apps). Everything shown comes from family members' text, so it's only ever
+// put on the page with textContent, and only http(s) links are followed.
+(function () {
+  const root = document.getElementById("root");
+  let nextId = 1;
+  const pending = new Map();
+  let hostCaps = {};
+  const canCall = () => !!hostCaps.serverTools; // the host passes our tool calls on
+  let toolName = null;   // which tool this view was opened for
+  let toolArgs = {};     // and with what arguments
+  let current = null;    // the last result shown
+
+  function post(msg) { window.parent.postMessage(Object.assign({ jsonrpc: "2.0" }, msg), "*"); }
+  function request(method, params) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      post({ id, method, params });
+    });
+  }
+  function notify(method, params) { post({ method, params: params || {} }); }
+
+  window.addEventListener("message", (ev) => {
+    if (ev.source !== window.parent) return;
+    const m = ev.data;
+    if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id !== undefined && !m.method) {
+      const p = pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      if (m.error) p.reject(new Error(m.error.message || "The request failed."));
+      else p.resolve(m.result);
+      return;
+    }
+    switch (m.method) {
+      case "ui/notifications/tool-input":
+        toolArgs = (m.params && m.params.arguments) || {};
+        break;
+      case "ui/notifications/tool-result":
+        show(m.params);
+        break;
+      case "ui/notifications/host-context-changed":
+        applyContext(m.params || {});
+        break;
+      case "ui/notifications/tool-cancelled":
+        if (!current) root.replaceChildren(el("p", "empty", "Cancelled."));
+        break;
+      case "ui/resource-teardown":
+      case "ping":
+        if (m.id !== undefined) post({ id: m.id, result: {} });
+        break;
+      default:
+        if (m.id !== undefined) post({ id: m.id, error: { code: -32601, message: "Method not found" } });
+    }
+  });
+
+  function applyContext(ctx) {
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars) for (const [k, v] of Object.entries(vars)) {
+      if (typeof v === "string" && k.startsWith("--")) document.documentElement.style.setProperty(k, v);
+    }
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.style.colorScheme = ctx.theme;
+      document.documentElement.dataset.theme = ctx.theme;
+    }
+    if (ctx.toolInfo && ctx.toolInfo.tool && ctx.toolInfo.tool.name) toolName = ctx.toolInfo.tool.name;
+  }
+
+  // ---- small DOM helpers (text only, never HTML) ----
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function httpUrl(raw) {
+    try { const u = new URL(raw); return u.protocol === "https:" || u.protocol === "http:" ? u.href : null; }
+    catch (_) { return null; }
+  }
+  function sameOrigin(raw, base) {
+    try { return !!base && new URL(raw).origin === new URL(base).origin && httpUrl(raw); }
+    catch (_) { return false; }
+  }
+  function openLink(url) {
+    const safe = httpUrl(url);
+    if (!safe) return;
+    request("ui/open-link", { url: safe }).catch(() => {});
+  }
+  function titleLink(text, url) {
+    const safe = url && httpUrl(url);
+    if (!safe) return el("div", "title", text);
+    const a = el("a", "title", text);
+    a.href = safe;
+    a.rel = "noopener noreferrer";
+    a.target = "_blank";
+    a.addEventListener("click", (e) => { e.preventDefault(); openLink(safe); });
+    return a;
+  }
+  function picture(src, base) {
+    // Pictures only from our own site (the CSP allows nothing else anyway).
+    if (src && sameOrigin(src, base)) {
+      const img = el("img", "pic");
+      img.alt = "";
+      img.loading = "lazy";
+      img.addEventListener("error", () => img.replaceWith(el("div", "pic", "🎁")), { once: true });
+      img.src = src;
+      return img;
+    }
+    return el("div", "pic", "🎁");
+  }
+  function joinMeta(parts) { return parts.filter(Boolean).join(" · "); }
+  function textOf(result) {
+    return ((result && result.content) || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+  }
+
+  async function callTool(name, args) {
+    const res = await request("tools/call", { name, arguments: args });
+    if (res && res.isError) throw new Error(textOf(res) || "That didn't work.");
+    return res;
+  }
+  function tellModel(text) {
+    if (!hostCaps.updateModelContext) return;
+    request("ui/update-model-context", { content: [{ type: "text", text }] }).catch(() => {});
+  }
+
+  // ---- rendering ----
+  function show(result) {
+    if (!result) return;
+    if (result.isError) {
+      root.replaceChildren(el("p", "err", textOf(result) || "Something went wrong."));
+      return;
+    }
+    const data = result.structuredContent;
+    current = data;
+    if (data && Array.isArray(data.wishes)) renderList(data);
+    else if (data && Array.isArray(data.to_buy)) renderShopping(data);
+    else root.replaceChildren(el("p", "sub", textOf(result)));
+  }
+
+  function renderList(list) {
+    const base = list.web_url;
+    const head = el("header");
+    const h = el("h1");
+    h.append(titleLink(list.title, list.web_url));
+    head.append(h);
+    const who = list.recipient ? "For " + list.recipient : "By " + list.owner;
+    head.append(el("div", "sub", joinMeta([who, list.event_date, list.countdown, list.archived ? "Archived" : null])));
+    const out = [head];
+    if (list.description) out.push(el("p", "notes", list.description));
+    if (list.reservations === "hidden_from_you") {
+      out.push(el("div", "note", "What others have reserved here stays a surprise until the reveal month."));
+    }
+    const r = list.reserving || {};
+    const ul = el("ul", "cards");
+    for (const w of list.wishes) ul.append(wishCard(w, r, base, list));
+    if (!list.wishes.length) out.push(el("p", "empty", "No wishes here yet."));
+    else out.push(ul);
+    root.replaceChildren(...out);
+  }
+
+  function wishCard(w, reserving, base, list) {
+    const li = el("li", "card" + (w.status === "received" ? " done" : ""));
+    li.append(picture(w.picture, base));
+    const main = el("div", "main");
+    main.append(titleLink(w.title, w.url));
+    const tags = el("div", "meta");
+    if (w.priority === "most_wanted") tags.append(el("span", "tag hi", "Most wanted"));
+    if (w.status === "received") tags.append(el("span", "tag ok", "Received"));
+    else if (w.status === "fully_reserved") tags.append(el("span", "tag ok", "Taken"));
+    if (w.quantity > 1) tags.append(el("span", "tag", "Wants " + w.quantity));
+    tags.append(document.createTextNode(joinMeta([w.price, w.store])));
+    main.append(tags);
+    if (w.notes) main.append(el("div", "notes", w.notes));
+    const res = w.reservations;
+    if (res) {
+      const bits = [];
+      if (res.your_quantity) bits.push("You're getting " + res.your_quantity);
+      for (const g of res.by_others || []) bits.push(g.name + (g.quantity > 1 ? " ×" + g.quantity : ""));
+      if (bits.length) main.append(el("div", "meta", (res.your_quantity ? "" : "Reserved by ") + bits.join(", ")));
+    }
+    if (w.revealed_gifts && w.revealed_gifts.length) {
+      main.append(el("div", "meta", "From " + w.revealed_gifts.map((g) => g.name).join(", ")));
+    }
+    if (canCall() && reserving.you_can_reserve && w.status !== "received" && res) {
+      const mine = res.your_quantity || 0;
+      const room = mine + (res.still_wanted || 0);
+      const controls = room > 0 && reserveControls(w, reserving, list, mine, room);
+      if (controls) main.append(controls);
+    }
+    li.append(main);
+    return li;
+  }
+
+  function reserveControls(w, reserving, list, mine, room) {
+    const box = el("div", "actions");
+    let qty = null;
+    if (room > 1) {
+      qty = el("input");
+      qty.type = "number"; qty.min = "1"; qty.max = String(room); qty.value = String(mine || 1);
+      qty.setAttribute("aria-label", "How many");
+      box.append(qty);
+    }
+    let month = null;
+    if (reserving.reveal_month_required && !mine) {
+      const lab = el("label", "check", "Reveal from");
+      month = el("input");
+      month.type = "month";
+      if (reserving.earliest_reveal_month) month.min = reserving.earliest_reveal_month;
+      month.value = reserving.suggested_reveal_month || reserving.earliest_reveal_month || "";
+      lab.append(month);
+      box.append(lab);
+    }
+    if (mine && !qty) return null; // nothing left to change
+    const btn = el("button", mine ? "quiet" : "", mine ? "Change" : "I'll get this");
+    const err = el("div", "err");
+    err.hidden = true;
+    btn.addEventListener("click", async () => {
+      const args = { wish_id: w.wish_id };
+      if (qty) args.quantity = Math.max(1, Math.min(room, parseInt(qty.value, 10) || 1));
+      if (month && month.value) args.reveal_month = month.value;
+      btn.disabled = true; err.hidden = true;
+      try {
+        await callTool("reserve_wish", args);
+        tellModel("In the view, the person reserved wish " + w.wish_id + " on list " + list.list_id + ".");
+        await refresh();
+      } catch (e) {
+        err.textContent = e.message; err.hidden = false; btn.disabled = false;
+      }
+    });
+    box.append(btn, err);
+    return box;
+  }
+
+  function renderShopping(s) {
+    const out = [el("h1", null, "Gifts you're getting")];
+    if (s.still_to_spend) out.push(el("div", "sub total", "Still to spend: " + s.still_to_spend));
+    if (!s.to_buy.length && !s.bought.length) {
+      out.push(el("p", "empty", "Nothing reserved yet."));
+    }
+    const editable = canCall() && s.can_mark_bought;
+    if (s.to_buy.length) {
+      out.push(el("h2", null, "To buy"));
+      out.push(shoppingCards(s.to_buy, editable));
+    }
+    if (s.bought.length) {
+      out.push(el("h2", null, "Bought"));
+      out.push(shoppingCards(s.bought, editable));
+    }
+    root.replaceChildren(...out);
+  }
+
+  function shoppingCards(items, editable) {
+    const ul = el("ul", "cards");
+    for (const r of items) {
+      const li = el("li", "card" + (r.bought ? " done" : ""));
+      const main = el("div", "main");
+      main.append(titleLink(r.title + (r.quantity > 1 ? " ×" + r.quantity : ""), r.url));
+      main.append(el("div", "meta", joinMeta(["For " + r.recipient, r.list_title, r.event_date, r.price_each, r.store])));
+      if (r.reveal_month) main.append(el("div", "meta", "They can see it's from you from " + r.reveal_month));
+      if (!editable) { li.append(main); ul.append(li); continue; }
+      const box = el("div", "actions");
+      const lab = el("label", "check");
+      const cb = el("input");
+      cb.type = "checkbox"; cb.checked = !!r.bought;
+      lab.append(cb, document.createTextNode(" Bought"));
+      const err = el("div", "err");
+      err.hidden = true;
+      cb.addEventListener("change", async () => {
+        cb.disabled = true; err.hidden = true;
+        try {
+          await callTool("update_reservation", { reservation_id: r.reservation_id, bought: cb.checked });
+          tellModel("In the view, the person marked reservation " + r.reservation_id + (cb.checked ? " bought." : " not bought yet."));
+          await refresh();
+        } catch (e) {
+          cb.checked = !cb.checked; cb.disabled = false;
+          err.textContent = e.message; err.hidden = false;
+        }
+      });
+      box.append(lab, err);
+      main.append(box);
+      li.append(main);
+      ul.append(li);
+    }
+    return ul;
+  }
+
+  async function refresh() {
+    let res;
+    if (current && Array.isArray(current.wishes)) {
+      const args = Object.assign({}, toolArgs, { list_id: current.list_id });
+      res = await callTool("view_list", args);
+    } else {
+      res = await callTool("get_shopping_list", {});
+    }
+    show(res);
+  }
+
+  // ---- size reporting ----
+  let lastH = 0, lastW = 0, queued = false;
+  function reportSize() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+      const w = Math.ceil(window.innerWidth);
+      if (h !== lastH || w !== lastW) {
+        lastH = h; lastW = w;
+        notify("ui/notifications/size-changed", { width: w, height: h });
+      }
+    });
+  }
+
+  request("ui/initialize", {
+    appInfo: { name: "wishful-thinking-wishes", version: "1.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+    protocolVersion: "2026-01-26",
+  }).then((res) => {
+    hostCaps = (res && res.hostCapabilities) || {};
+    applyContext((res && res.hostContext) || {});
+    notify("ui/notifications/initialized");
+    const ro = new ResizeObserver(reportSize);
+    ro.observe(document.documentElement);
+    ro.observe(document.body);
+    reportSize();
+  }).catch(() => {
+    root.replaceChildren(el("p", "err", "This view couldn't connect to the app showing it."));
+  });
+})();
+</script>
+</body>
+</html>
