@@ -35,7 +35,7 @@ use crate::oauth;
 use crate::service::Actor;
 use crate::AppState;
 
-pub use out::Links;
+pub use out::{one_line, Links};
 
 /// Where the endpoint lives.
 pub const PATH: &str = "/mcp";

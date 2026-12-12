@@ -257,6 +257,14 @@ pub async fn sweep(db: &Db) -> sqlx::Result<()> {
         .bind(&now)
         .execute(db)
         .await?;
+    // Registration needs no account, so apps that registered but were never connected go.
+    sqlx::query(
+        "DELETE FROM oauth_clients WHERE metadata_doc = 0 AND created_at < datetime('now', ?)
+            AND client_id NOT IN (SELECT client_id FROM oauth_grants)",
+    )
+    .bind(format!("-{} days", endpoints::UNUSED_CLIENT_DAYS))
+    .execute(db)
+    .await?;
     Ok(())
 }
 

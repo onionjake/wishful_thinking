@@ -294,6 +294,8 @@ pub async fn sign_out_everywhere(
         .execute(&state.db)
         .await?
         .rows_affected();
+    // Connected apps too: someone who lost their account to an attacker loses the attacker's apps.
+    crate::oauth::revoke_all(&state.db, id).await?;
     tracing::info!(
         admin_id = admin.id,
         user_id = id,
@@ -304,7 +306,7 @@ pub async fn sign_out_everywhere(
         &format!("/admin/users/{id}"),
         "ok",
         &format!(
-            "Ended {ended} session{}.",
+            "Ended {ended} session{} and disconnected their apps.",
             if ended == 1 { "" } else { "s" }
         ),
     ))

@@ -224,6 +224,34 @@ pub async fn fetch(client: &reqwest::Client, url: &Url) -> Result<Fetched, Fetch
     })
 }
 
+/// Fetch a JSON document of at most `max_bytes` from exactly `url` (no redirects elsewhere).
+pub async fn fetch_json(
+    client: &reqwest::Client,
+    url: &Url,
+    max_bytes: usize,
+) -> Result<serde_json::Value, FetchError> {
+    let mut resp = client
+        .get(url.clone())
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(map_err)?;
+    if !resp.status().is_success() {
+        return Err(FetchError::Status(resp.status().as_u16()));
+    }
+    if resp.url() != url {
+        return Err(FetchError::InvalidUrl);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(map_err)? {
+        body.extend_from_slice(&chunk);
+        if body.len() > max_bytes {
+            return Err(FetchError::TooLarge);
+        }
+    }
+    serde_json::from_slice(&body).map_err(|_| FetchError::InvalidUrl)
+}
+
 /// Largest picture that will be downloaded and kept.
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 

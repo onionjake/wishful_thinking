@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(storage = ?state.storage, "pictures are kept in this store");
     images::spawn_worker(state.clone());
 
-    // Expired sessions are swept hourly.
+    // Expired sessions, OAuth codes and app connections are swept hourly.
     let db = state.db.clone();
     tokio::spawn(async move {
         loop {
@@ -58,6 +58,9 @@ async fn main() -> anyhow::Result<()> {
                 .await
             {
                 tracing::warn!(error = %e, "session cleanup failed");
+            }
+            if let Err(e) = wishful_thinking::oauth::sweep(&db).await {
+                tracing::warn!(error = %e, "OAuth cleanup failed");
             }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }

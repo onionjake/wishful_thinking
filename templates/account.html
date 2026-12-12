@@ -24,6 +24,26 @@
     </form>
   </section>
 </div>
+<section class="card" id="agents">
+  <h2>Use your lists from an AI assistant</h2>
+  <p class="muted">Claude, ChatGPT and other assistants that support MCP connectors can read your lists, add wishes, reserve gifts and keep your shopping list for you. Add a custom connector with this address, then sign in here when it asks:</p>
+  <div class="copy-row">
+    <input id="mcp-url" value="{{ mcp_url }}" readonly aria-label="MCP server address">
+    <button class="btn btn-small" type="button" data-copy="#mcp-url">Copy</button>
+  </div>
+  <p class="muted small">It sees only what you can see, so surprises stay hidden from it too.</p>
+  {% if !apps.is_empty() %}
+  <h3>Connected apps</h3>
+  <ul class="plain-list">
+    {% for app in apps %}
+    <li class="row-between">
+      <span><b>{{ app.client_name }}</b> <span class="muted small">· {% if app.can_write() %}can read and change{% else %}read only{% endif %} · connected {{ app.connected_on() }}{% if let Some(used) = app.last_used() %} · last used {{ used }}{% endif %}</span></span>
+      <form method="post" action="/account/apps/{{ app.id }}/disconnect"><button class="btn btn-small btn-ghost" type="submit">Disconnect</button></form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
 <section class="card" id="bookmarklet">
   <h2>Add-to-list button for your browser</h2>
   <p class="muted">On any store's product page, tap this bookmark to add the item to one of your lists. It opens in a new tab, so close that tab after saving and you're back where you were shopping. It reads the product from the page you're looking at, so it works even for stores like Walmart that block our importer with a robot check.</p>

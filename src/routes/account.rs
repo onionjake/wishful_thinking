@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::auth::{self, redirect_flash};
 use crate::db::User;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::templates::{render, AccountPage, Ctx, LoginPage, SignupPage};
 use crate::util;
 use crate::AppState;
@@ -189,9 +189,11 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppRes
     Ok(resp)
 }
 
-pub async fn account_page(ctx: Ctx) -> AppResult<Response> {
+pub async fn account_page(State(state): State<AppState>, ctx: Ctx) -> AppResult<Response> {
     let user = ctx.require_user()?.clone();
     render(AccountPage {
+        apps: crate::oauth::connected_apps(&state.db, user.id).await?,
+        mcp_url: format!("{}{}", ctx.base_url, crate::mcp::PATH),
         ctx,
         user,
         error: None,
@@ -213,11 +215,7 @@ pub async fn update_account(
     let name = f.display_name.trim();
     let email = f.email.trim().to_lowercase();
     if name.is_empty() || !email.contains('@') {
-        return render(AccountPage {
-            ctx,
-            user,
-            error: Some("Name and a valid email are required.".into()),
-        });
+        return account_error(&state, ctx, user, "Name and a valid email are required.").await;
     }
     let res = sqlx::query("UPDATE users SET display_name = ?, email = ? WHERE id = ?")
         .bind(name)
@@ -227,11 +225,7 @@ pub async fn update_account(
         .await;
     match res {
         Ok(_) => Ok(redirect_flash("/account", "ok", "Profile updated.")),
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => render(AccountPage {
-            ctx,
-            user,
-            error: Some("Another account already uses that email.".into()),
-        }),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => account_error(&state, ctx, user, "Another account already uses that email.").await,
         Err(e) => Err(e.into()),
     }
 }
@@ -253,24 +247,50 @@ pub async fn change_password(
         .fetch_one(&state.db)
         .await?;
     if !auth::verify_password(&f.current, &hash).await {
-        return render(AccountPage {
-            ctx,
-            user,
-            error: Some("Your current password is incorrect.".into()),
-        });
+        return account_error(&state, ctx, user, "Your current password is incorrect.").await;
     }
     if f.new_password.chars().count() < 8 {
-        return render(AccountPage {
-            ctx,
-            user,
-            error: Some("New passwords need at least 8 characters.".into()),
-        });
+        return account_error(&state, ctx, user, "New passwords need at least 8 characters.").await;
     }
     let new_hash = auth::hash_password(&f.new_password).await?;
+    // Apps connected with the old password may be someone else's.
+    let apps = crate::oauth::connected_apps(&state.db, user.id).await?.len();
+    let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
         .bind(new_hash)
         .bind(user.id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    Ok(redirect_flash("/account", "ok", "Password changed."))
+    crate::oauth::revoke_all(&mut *tx, user.id).await?;
+    tx.commit().await?;
+    let msg = if apps > 0 {
+        "Password changed. Connected apps were disconnected; connect them again if you use them."
+    } else {
+        "Password changed."
+    };
+    Ok(redirect_flash("/account", "ok", msg))
+}
+
+/// Disconnect an AI app from the account.
+pub async fn disconnect_app(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> AppResult<Response> {
+    let user = ctx.require_user()?.clone();
+    if !crate::oauth::disconnect(&state.db, user.id, id).await? {
+        return Err(AppError::NotFound);
+    }
+    Ok(redirect_flash("/account#agents", "ok", "App disconnected."))
+}
+
+/// The Account page again, with a problem to fix.
+async fn account_error(state: &AppState, ctx: Ctx, user: User, error: &str) -> AppResult<Response> {
+    render(AccountPage {
+        apps: crate::oauth::connected_apps(&state.db, user.id).await?,
+        mcp_url: format!("{}{}", ctx.base_url, crate::mcp::PATH),
+        ctx,
+        user,
+        error: Some(error.to_string()),
+    })
 }

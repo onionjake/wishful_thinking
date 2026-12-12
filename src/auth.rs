@@ -76,6 +76,7 @@ pub async fn reset_password(db: &Db, email: &str) -> anyhow::Result<Option<Strin
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    crate::oauth::revoke_all(&mut *tx, user_id).await?;
     tx.commit().await?;
     Ok(Some(password))
 }

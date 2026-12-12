@@ -76,6 +76,14 @@ impl Importer {
         }
     }
 
+    /// Fetch a small JSON document (an OAuth client's metadata document) with the same
+    /// protections as imports: public addresses only, size and time limits. The document must
+    /// be at exactly `raw_url`, not somewhere it redirects to.
+    pub async fn fetch_json(&self, raw_url: &str) -> Result<serde_json::Value, fetch::FetchError> {
+        let url = fetch::validate_url(raw_url, self.allow_private)?;
+        fetch::fetch_json(&self.http, &url, 64 * 1024).await
+    }
+
     /// Download a picture for keeping. Returns the bytes and their image type.
     pub async fn download_image(
         &self,

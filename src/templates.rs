@@ -156,6 +156,10 @@ pub struct AccountPage {
     pub ctx: Ctx,
     pub user: User,
     pub error: Option<String>,
+    /// AI apps connected over MCP.
+    pub apps: Vec<crate::oauth::ConnectedApp>,
+    /// The address to give an AI app.
+    pub mcp_url: String,
 }
 
 impl AccountPage {

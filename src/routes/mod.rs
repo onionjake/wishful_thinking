@@ -122,6 +122,13 @@ pub fn router(state: AppState) -> Router {
             post(admin::sign_out_everywhere),
         )
         .route("/admin/stop", post(admin::stop_acting))
+        // connecting AI agents (the consent page is behind the cookie sign-in)
+        .route(
+            "/oauth/authorize",
+            get(crate::oauth::endpoints::authorize_page)
+                .post(crate::oauth::endpoints::authorize_decision),
+        )
+        .route("/account/apps/{id}/disconnect", post(account::disconnect_app))
         .route(
             "/join/{token}",
             get(families::join_page).post(families::join),
@@ -137,15 +144,16 @@ pub fn router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
-/// `/mcp`, behind its bearer-token check. Browser-based MCP clients call it from other origins;
-/// that's safe because it only honours `Authorization` headers, never cookies.
+/// `/mcp`, behind its bearer-token check, and the OAuth endpoints apps call directly. Browser-
+/// based MCP clients call them from other origins; that's safe because they never use cookies.
 fn mcp_routes(state: AppState) -> Router {
     Router::new()
         .route_service(crate::mcp::PATH, crate::mcp::service(state.clone()))
         .route_layer(middleware::from_fn_with_state(
-            state,
+            state.clone(),
             crate::mcp::require_token,
         ))
+        .merge(crate::oauth::endpoints::api_routes().with_state(state))
         .layer(cors())
 }
 

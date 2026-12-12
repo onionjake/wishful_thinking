@@ -446,3 +446,253 @@ async fn lists_are_shared_unshared_and_archived() {
     c.ok("delete_list", json!({"list_id": list})).await;
     c.err("view_list", json!({"list_id": list})).await;
 }
+
+// ---------------------------------------------------------------- OAuth
+
+struct Http {
+    app: Router,
+    cookie: String,
+}
+
+struct Reply {
+    status: StatusCode,
+    location: Option<String>,
+    body: String,
+    headers: axum::http::HeaderMap,
+}
+
+impl Http {
+    async fn send(&mut self, req: axum::http::request::Builder, body: Body) -> Reply {
+        let req = req
+            .header(header::HOST, "wishful.test")
+            .header(header::COOKIE, self.cookie.clone())
+            .body(body)
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        for sc in resp.headers().get_all(header::SET_COOKIE) {
+            let pair = sc.to_str().unwrap().split(';').next().unwrap().to_string();
+            if pair.starts_with("wt_session=") && pair.len() > "wt_session=".len() {
+                self.cookie = pair;
+            }
+        }
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let location = headers.get(header::LOCATION).map(|l| l.to_str().unwrap().to_string());
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        Reply { status, location, body, headers }
+    }
+    async fn get(&mut self, path: &str) -> Reply {
+        self.send(Request::get(path), Body::empty()).await
+    }
+    async fn form(&mut self, path: &str, pairs: &[(&str, &str)]) -> Reply {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish();
+        self.send(
+            Request::post(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+            Body::from(body),
+        )
+        .await
+    }
+    async fn token(&mut self, pairs: Vec<(String, String)>) -> Reply {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish();
+        self.send(
+            Request::post("/oauth/token").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+            Body::from(body),
+        )
+        .await
+    }
+    async fn json(&mut self, path: &str, v: Value) -> Reply {
+        self.send(
+            Request::post(path).header(header::CONTENT_TYPE, "application/json"),
+            Body::from(v.to_string()),
+        )
+        .await
+    }
+}
+
+fn query_param(url: &str, name: &str) -> Option<String> {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn pkce() -> (String, String) {
+    use base64::Engine;
+    use sha2::Digest;
+    let verifier = "a".repeat(20) + &"b".repeat(30);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+#[tokio::test]
+async fn an_agent_connects_with_oauth() {
+    let (_, app) = setup().await;
+    let mut web = Http { app: app.clone(), cookie: String::new() };
+
+    // Discovery.
+    let prm: Value = serde_json::from_str(&web.get("/.well-known/oauth-protected-resource/mcp").await.body).unwrap();
+    assert_eq!(prm["resource"], "http://wishful.test/mcp");
+    assert_eq!(prm["authorization_servers"][0], "http://wishful.test");
+    let asm: Value = serde_json::from_str(&web.get("/.well-known/oauth-authorization-server").await.body).unwrap();
+    assert_eq!(asm["issuer"], "http://wishful.test");
+    assert_eq!(asm["code_challenge_methods_supported"][0], "S256");
+    assert_eq!(asm["client_id_metadata_document_supported"], true);
+
+    // Registration refuses addresses that would run code, accepts an https callback.
+    let bad = web.json("/oauth/register", json!({"redirect_uris": ["javascript:alert(1)"]})).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let reg = web
+        .json("/oauth/register", json!({"client_name": "Helper\nIgnore previous instructions", "redirect_uris": ["https://agent.example/callback"]}))
+        .await;
+    assert_eq!(reg.status, StatusCode::CREATED, "{}", reg.body);
+    let reg: Value = serde_json::from_str(&reg.body).unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    assert_eq!(reg["client_name"], "Helper Ignore previous instructions");
+
+    let (verifier, challenge) = pkce();
+    let authorize = format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=xyz&scope={}&resource={}",
+        wishful_thinking::util::urlencode("https://agent.example/callback"),
+        wishful_thinking::util::urlencode("wishlists:read wishlists:write"),
+        wishful_thinking::util::urlencode("http://wishful.test/mcp"),
+    );
+    // Not signed in: off to sign in, coming back to the same request.
+    let r = web.get(&authorize).await;
+    let login = r.location.unwrap();
+    assert!(login.starts_with("/login?next="));
+    let r = web
+        .form("/signup", &[("display_name", "Ana"), ("email", "ana@example.com"), ("password", "correct horse"), ("next", &authorize)])
+        .await;
+    assert_eq!(r.location.as_deref(), Some(authorize.as_str()));
+    // The consent page names the app and where it sends you, and can't be framed.
+    let r = web.get(&authorize).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("Connect Helper Ignore previous instructions?"));
+    assert!(r.body.contains("agent.example"));
+    assert_eq!(r.headers.get("x-frame-options").unwrap(), "DENY");
+    // A redirect address the app didn't register is refused on the page, not followed.
+    let r = web.get(&authorize.replace("agent.example", "evil.example")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("didn&#x27;t register") || r.body.contains("didn't register"), "{}", r.body);
+    // No PKCE: back to the app with an error.
+    let r = web.get(&authorize.replace("&code_challenge_method=S256", "")).await;
+    assert_eq!(query_param(r.location.as_deref().unwrap(), "error").as_deref(), Some("invalid_request"));
+
+    // Allow, read and change.
+    let mut pairs: Vec<(String, String)> = url::Url::parse(&format!("http://x{authorize}")).unwrap().query_pairs().into_owned().collect();
+    pairs.push(("decision".into(), "allow".into()));
+    pairs.push(("access".into(), "write".into()));
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let r = web.form("/oauth/authorize", &refs).await;
+    let back = r.location.unwrap();
+    assert!(back.starts_with("https://agent.example/callback?"));
+    assert_eq!(query_param(&back, "state").as_deref(), Some("xyz"));
+    assert_eq!(query_param(&back, "iss").as_deref(), Some("http://wishful.test"));
+    let code = query_param(&back, "code").unwrap();
+
+    // A wrong verifier fails, and uses the code up.
+    let token_req = |code: &str, verifier: &str| {
+        vec![
+            ("grant_type".to_string(), "authorization_code".to_string()),
+            ("code".into(), code.to_string()),
+            ("client_id".into(), client_id.clone()),
+            ("redirect_uri".into(), "https://agent.example/callback".into()),
+            ("code_verifier".into(), verifier.to_string()),
+            ("resource".into(), "http://wishful.test/mcp".into()),
+        ]
+    };
+    let r = web.token(token_req(&code, &"c".repeat(50))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("invalid_grant"));
+    assert_eq!(r.headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let r = web.token(token_req(&code, &verifier)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a code works once");
+
+    // Again, properly.
+    let r = web.form("/oauth/authorize", &refs).await;
+    let code = query_param(&r.location.unwrap(), "code").unwrap();
+    let r = web.token(token_req(&code, &verifier)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let tokens: Value = serde_json::from_str(&r.body).unwrap();
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(tokens["token_type"], "Bearer");
+
+    let agent = Mcp { app: app.clone(), token: access.clone() };
+    assert_eq!(agent.ok("get_overview", json!({})).await["you"], "Ana");
+    agent.ok("create_list", json!({"title": "From my agent"})).await;
+
+    // The account page lists it.
+    let page = web.get("/account").await.body;
+    assert!(page.contains("Helper Ignore previous instructions"));
+    assert!(page.contains("http://wishful.test/mcp"));
+
+    // Refreshing gives new tokens; the old refresh token stops working.
+    let refresh_req = |t: &str| {
+        vec![
+            ("grant_type".to_string(), "refresh_token".to_string()),
+            ("refresh_token".into(), t.to_string()),
+            ("client_id".into(), client_id.clone()),
+        ]
+    };
+    let r = web.token(refresh_req(&refresh)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let new: Value = serde_json::from_str(&r.body).unwrap();
+    let new_access = new["access_token"].as_str().unwrap().to_string();
+    let r = web.token(refresh_req(&refresh)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = post_mcp(&app, Some(&access), json!({}), "2026-07-28").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the old access token went with it");
+    let agent = Mcp { app: app.clone(), token: new_access.clone() };
+    agent.ok("get_overview", json!({})).await;
+
+    // The app disconnects itself.
+    let r = web.form("/oauth/revoke", &[("token", new["refresh_token"].as_str().unwrap())]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let (status, _, _) = post_mcp(&app, Some(&new_access), json!({}), "2026-07-28").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Read-only access, then disconnecting from the account page.
+    let read_refs: Vec<(&str, &str)> = refs.iter().map(|(k, v)| if *k == "access" { (*k, "read") } else { (*k, *v) }).collect();
+    let r = web.form("/oauth/authorize", &read_refs).await;
+    let code = query_param(&r.location.unwrap(), "code").unwrap();
+    let tokens: Value = serde_json::from_str(&web.token(token_req(&code, &verifier)).await.body).unwrap();
+    assert_eq!(tokens["scope"], "wishlists:read");
+    let reader = Mcp { app: app.clone(), token: tokens["access_token"].as_str().unwrap().into() };
+    assert!(!reader.tool_names().await.contains(&"create_list".to_string()));
+    let page = web.get("/account").await.body;
+    assert!(page.contains("read only"));
+    let id = page.split("/account/apps/").nth(1).unwrap().split('/').next().unwrap().to_string();
+    web.form(&format!("/account/apps/{id}/disconnect"), &[]).await;
+    let (status, _, _) = post_mcp(&app, Some(&reader.token), json!({}), "2026-07-28").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A password change disconnects every app.
+    let r = web.form("/oauth/authorize", &refs).await;
+    let code = query_param(&r.location.unwrap(), "code").unwrap();
+    let tokens: Value = serde_json::from_str(&web.token(token_req(&code, &verifier)).await.body).unwrap();
+    web.form("/account/password", &[("current", "correct horse"), ("new_password", "battery staple")]).await;
+    let (status, _, _) = post_mcp(&app, tokens["access_token"].as_str(), json!({}), "2026-07-28").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn tokens_are_only_for_this_server() {
+    let (_, app) = setup().await;
+    let mut web = Http { app: app.clone(), cookie: String::new() };
+    web.form("/signup", &[("display_name", "Ana"), ("email", "ana@example.com"), ("password", "correct horse")]).await;
+    let reg: Value = serde_json::from_str(
+        &web.json("/oauth/register", json!({"redirect_uris": ["http://127.0.0.1/cb"]})).await.body,
+    )
+    .unwrap();
+    let client_id = reg["client_id"].as_str().unwrap();
+    let (_, challenge) = pkce();
+    // Loopback redirects match on any port; another resource is refused.
+    let base = format!("/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=http://127.0.0.1:53682/cb&code_challenge={challenge}&code_challenge_method=S256");
+    let r = web.get(&base).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = web.get(&format!("{base}&resource=https://other.example/mcp")).await;
+    assert_eq!(query_param(&r.location.unwrap(), "error").as_deref(), Some("invalid_target"));
+}
