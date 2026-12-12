@@ -18,6 +18,9 @@ futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 object_store = "0.14.2"
 rand = "0.8"
+# The official MCP SDK. Its API still moves between minor releases, so it is pinned.
+rmcp = { version = "~3.13", features = ["transport-streamable-http-server"] }
+schemars = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "gzip", "brotli", "deflate"] }
 scraper = "0.20"
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +30,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"

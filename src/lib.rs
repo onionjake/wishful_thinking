@@ -6,6 +6,8 @@ pub mod db;
 pub mod error;
 pub mod images;
 pub mod importer;
+pub mod mcp;
+pub mod oauth;
 pub mod routes;
 pub mod service;
 pub mod storage;

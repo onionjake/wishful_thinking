@@ -462,3 +462,23 @@ pub async fn view(
         default_reveal,
     })
 }
+
+/// A list as `actor` may see it, after checking they may see it at all. Anything showing
+/// reservations to someone other than the web pages should come through here.
+pub async fn view_for(db: &Db, actor: &Actor, list_id: i64, sort: Sort) -> AppResult<ListView> {
+    let (list, access) = viewable(db, actor.id(), list_id).await?;
+    view(db, &Viewer::from(actor), list, access, false, sort).await
+}
+
+/// The families (of the actor's own) a list is shared with, as ids.
+pub async fn my_shared_families(db: &Db, actor: &Actor, list_id: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT wf.family_id FROM wishlist_families wf JOIN family_members fm
+            ON fm.family_id = wf.family_id AND fm.user_id = ?
+          WHERE wf.wishlist_id = ?",
+    )
+    .bind(actor.id())
+    .bind(list_id)
+    .fetch_all(db)
+    .await
+}

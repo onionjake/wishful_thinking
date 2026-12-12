@@ -130,6 +130,39 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::auth::middleware,
         ))
+        .with_state(state.clone())
+        // Agents authenticate with bearer tokens, not cookies, so the MCP endpoint sits outside
+        // the cookie/CSRF middleware.
+        .merge(mcp_routes(state))
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+}
+
+/// `/mcp`, behind its bearer-token check. Browser-based MCP clients call it from other origins;
+/// that's safe because it only honours `Authorization` headers, never cookies.
+fn mcp_routes(state: AppState) -> Router {
+    Router::new()
+        .route_service(crate::mcp::PATH, crate::mcp::service(state.clone()))
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            crate::mcp::require_token,
+        ))
+        .layer(cors())
+}
+
+pub(crate) fn cors() -> tower_http::cors::CorsLayer {
+    use axum::http::{header, HeaderName, Method};
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("mcp-method"),
+            HeaderName::from_static("mcp-name"),
+            HeaderName::from_static("mcp-session-id"),
+            HeaderName::from_static("last-event-id"),
+        ])
+        .expose_headers([header::WWW_AUTHENTICATE, HeaderName::from_static("mcp-session-id")])
 }
