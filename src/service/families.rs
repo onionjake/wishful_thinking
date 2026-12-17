@@ -125,12 +125,15 @@ pub struct Invite {
     pub expires_at: Option<String>,
     pub uses: i64,
     pub max_uses: Option<i64>,
+    /// Who it was emailed to, if anyone.
+    pub emailed_to: Option<String>,
 }
 
 /// A family's invite links that still work.
 pub async fn open_invites(db: &Db, family_id: i64) -> sqlx::Result<Vec<Invite>> {
     sqlx::query_as(
-        "SELECT i.id, i.token, i.created_by, u.display_name AS created_by_name, i.expires_at, i.uses, i.max_uses
+        "SELECT i.id, i.token, i.created_by, u.display_name AS created_by_name, i.expires_at, i.uses, i.max_uses,
+                i.emailed_to
            FROM family_invites i JOIN users u ON u.id = i.created_by
           WHERE i.family_id = ? AND i.revoked = 0
             AND (i.expires_at IS NULL OR i.expires_at > datetime('now'))

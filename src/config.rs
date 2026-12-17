@@ -1,6 +1,7 @@
 use std::env;
 
 use crate::importer::llm::{LlmConfig, LlmMode};
+use crate::mail::{MailConfig, SmtpConfig};
 
 /// Runtime configuration, read from environment variables.
 #[derive(Clone, Debug)]
@@ -20,6 +21,8 @@ pub struct Config {
     /// `s3://…` once that feature is enabled) or a directory. Defaults to `storage/` next to the
     /// database file.
     pub storage_url: String,
+    /// How email is sent (password resets, invites).
+    pub mail: MailConfig,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -54,6 +57,11 @@ impl Config {
             llm,
             llm_mode,
             storage_url,
+            // A mistake here turns email off rather than stopping the whole site.
+            mail: mail_from_env().unwrap_or_else(|e| {
+                tracing::error!("email disabled: {e:#}");
+                MailConfig::Off
+            }),
         })
     }
 
@@ -68,6 +76,7 @@ impl Config {
             llm: None,
             llm_mode: LlmMode::Off,
             storage_url: "memory:///".into(),
+            mail: MailConfig::Memory,
         }
     }
 }
@@ -87,4 +96,39 @@ fn default_storage(database_url: &str) -> anyhow::Result<String> {
         .unwrap_or(std::path::Path::new("."))
         .join("storage");
     Ok(dir.to_string_lossy().into_owned())
+}
+
+/// `WT_SMTP_HOST` (with `WT_SMTP_USER`, `WT_SMTP_PASSWORD`, `WT_MAIL_FROM` and optionally
+/// `WT_SMTP_PORT`, default 465, and `WT_MAIL_DAILY_LIMIT`, default 100) sends real email;
+/// otherwise `WT_MAIL_LOG=1` logs it.
+pub fn mail_from_env() -> anyhow::Result<MailConfig> {
+    let Some(host) = var("WT_SMTP_HOST") else {
+        return Ok(if flag("WT_MAIL_LOG") {
+            MailConfig::Log
+        } else {
+            MailConfig::Off
+        });
+    };
+    let need = |name: &str| {
+        var(name).ok_or_else(|| anyhow::anyhow!("WT_SMTP_HOST is set, so {name} is needed too"))
+    };
+    let port = match var("WT_SMTP_PORT") {
+        None => 465,
+        Some(p) => p
+            .parse()
+            .map_err(|_| anyhow::anyhow!("WT_SMTP_PORT {p:?} isn't a port number"))?,
+    };
+    Ok(MailConfig::Smtp(SmtpConfig {
+        host,
+        port,
+        user: need("WT_SMTP_USER")?,
+        password: need("WT_SMTP_PASSWORD")?,
+        from: need("WT_MAIL_FROM")?,
+        daily_limit: match var("WT_MAIL_DAILY_LIMIT") {
+            None => 100,
+            Some(n) => n
+                .parse()
+                .map_err(|_| anyhow::anyhow!("WT_MAIL_DAILY_LIMIT {n:?} isn't a number"))?,
+        },
+    }))
 }

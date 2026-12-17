@@ -1,5 +1,5 @@
 # Production. The deploy workflow copies the binary to /srv/wishful, writes
-# .env (the site's base URL and the optional LLM key) and installs this unit.
+# .env (the site's base URL, the optional LLM key and the SMTP settings) and installs this unit.
 # A reverse proxy in front terminates TLS and forwards to :3000.
 [Unit]
 Description=Wishful Thinking

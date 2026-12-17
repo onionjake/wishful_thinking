@@ -6,6 +6,7 @@ use serde::Deserialize;
 use crate::auth::redirect_flash;
 use crate::db::{self, FamilySummary};
 use crate::error::{AppError, AppResult};
+use crate::mail::Email;
 use crate::templates::{render, Ctx, FamiliesPage, FamilyPage, InviteView, JoinPage};
 use crate::service::families;
 use crate::util;
@@ -78,6 +79,7 @@ pub async fn family_page(
                 .map(|e| util::pretty_date(&e[..10.min(e.len())])),
             uses: i.uses,
             max_uses: i.max_uses,
+            emailed_to: i.emailed_to,
         })
         .collect();
     let is_owner = family.role == "owner";
@@ -89,6 +91,7 @@ pub async fn family_page(
         invites,
         is_owner,
         me: user.id,
+        can_email: state.mailer.enabled(),
     })
 }
 
@@ -128,6 +131,8 @@ pub async fn rename_family(
 pub struct InviteForm {
     expires_days: Option<i64>,
     max_uses: Option<i64>,
+    /// Email the new link to this address too.
+    email: Option<String>,
 }
 
 pub async fn create_invite(
@@ -136,12 +141,79 @@ pub async fn create_invite(
     Path(id): Path<i64>,
     Form(f): Form<InviteForm>,
 ) -> AppResult<Response> {
-    families::create_invite(&state.db, &ctx.actor()?, id, f.expires_days, f.max_uses).await?;
-    Ok(redirect_flash(
-        &format!("/families/{id}#invites"),
-        "ok",
-        "Invite link ready — copy it and send it to your family.",
-    ))
+    let actor = ctx.actor()?;
+    let back = format!("/families/{id}#invites");
+    let to = util::non_empty(f.email.as_deref())
+        .map(|e| e.to_lowercase())
+        .filter(|_| state.mailer.enabled());
+    if let Some(to) = &to {
+        if !crate::mail::valid_address(to) {
+            return Ok(redirect_flash(&back, "error", "That email address doesn't look right."));
+        }
+        // Check membership before anything counts against the limits.
+        member_family(&state, id, actor.id()).await?;
+        if let Err(refused) = state
+            .allow_email(crate::mail::Kind::Invite, Some(actor.id()), to)
+            .await?
+        {
+            use crate::mail::Refused;
+            let why = match refused {
+                Refused::SenderLimit => "You've emailed a lot of invites today.",
+                Refused::AddressLimit => "That address was sent several emails from here lately.",
+                Refused::SiteLimit => "This site has sent all the email it can today.",
+            };
+            return Ok(redirect_flash(
+                &back,
+                "error",
+                &format!("{why} Nothing was sent: make a link without an email address and send it yourself, or try again tomorrow."),
+            ));
+        }
+    }
+    let token =
+        families::create_invite(&state.db, &actor, id, f.expires_days, f.max_uses).await?;
+    let Some(to) = to else {
+        return Ok(redirect_flash(
+            &back,
+            "ok",
+            "Invite link ready — copy it and send it to your family.",
+        ));
+    };
+    let family = member_family(&state, id, actor.id()).await?;
+    let me = ctx.require_user()?;
+    let link = state.absolute(&ctx.base_url, &format!("/join/{token}"));
+    let expires = match f.expires_days.filter(|d| *d > 0) {
+        Some(days) => format!("The link works for {} days.\n", days.min(365)),
+        None => String::new(),
+    };
+    let email = Email {
+        to: to.clone(),
+        reply_to: crate::mail::mailbox(&me.display_name, &me.email),
+        subject: format!("{} invited you to {} on Wishful Thinking", me.display_name, family.name),
+        body: format!(
+            "{inviter} invited you to join \"{family}\" on Wishful Thinking, where your family \
+             keeps wish lists and quietly reserves gifts for each other.\n\n\
+             Join here (you can make an account from the link):\n{link}\n\n\
+             {expires}\
+             Questions? Reply to this email to reach {inviter}.\n",
+            inviter = me.display_name,
+            family = family.name,
+        ),
+    };
+    // Wait for the mail server, so the page can say whether it worked.
+    if let Err(e) = state.mailer.send_now(email).await {
+        tracing::warn!(error = %e, "invite email failed");
+        return Ok(redirect_flash(
+            &back,
+            "error",
+            "The invite link is ready, but the email couldn't be sent. Copy the link below and send it yourself.",
+        ));
+    }
+    sqlx::query("UPDATE family_invites SET emailed_to = ? WHERE token = ?")
+        .bind(&to)
+        .bind(&token)
+        .execute(&state.db)
+        .await?;
+    Ok(redirect_flash(&back, "ok", &format!("Invite emailed to {to}.")))
 }
 
 pub async fn revoke_invite(

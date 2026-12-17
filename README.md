@@ -43,9 +43,34 @@ cargo run --release
 
 The database (`wishful.db`) is created and migrated automatically on startup.
 
-The app sends no email, so there is no "forgot password" link. To let someone back in, give their
-account a new random password and pass it on; they can change it on their account page. This also signs
-them out everywhere:
+### Email
+
+With an SMTP account set up (see `WT_SMTP_*` below), the sign-in page offers **Forgot your
+password?**, which emails a link that works once, for an hour, and a family's page can email an
+invite link, with replies going to whoever sent it. Port 465 uses TLS from the start; any other
+port must offer STARTTLS. Emailed links always use `WT_BASE_URL` (never the request's Host
+header), so email stays off until that is set too.
+
+Anyone can make an account, so sending is capped, counting every email in a log that deleting a
+family or an account doesn't reset: the whole site sends at most `WT_MAIL_DAILY_LIMIT` (100) a
+day, of which invites can use 80%, leaving room for reset links; any one address gets at most 5 of
+each kind a day and one every two minutes; and one person can email at most 20 invites a day. A
+mistake in the mail settings turns email off (the log says why) rather than stopping the site. The forgot-password page says the same whether or not an email went out;
+an invite says whether it was sent.
+
+To check the mail settings on the server, send a test email with the same environment the service
+has (this one doesn't count towards the limits):
+
+```sh
+sudo systemd-run --pipe --wait -p User=deploy -p EnvironmentFile=/srv/wishful/.env \
+  /srv/wishful/wishful_thinking test-email you@example.com
+```
+
+Without SMTP these features are hidden. For local development, `WT_MAIL_LOG=1` shows them and writes
+each email to the log instead of sending it.
+
+To let someone back in without email, give their account a new random password and pass it on; they
+can change it on their account page. This also signs them out everywhere:
 
 ```sh
 wishful_thinking reset-password sarah@example.com
@@ -101,6 +126,13 @@ as someone at the time; they're back to being themselves even if the flag is lat
 | `WT_LLM_BASE_URL` | provider default | Point at a proxy or a local server |
 | `WT_LLM_MODE` | `fallback` | `off`, `fallback` (only when structured data is incomplete) or `always` |
 | `WT_STORAGE_URL` | `storage/` next to the database | Where downloaded pictures are kept: a directory, `file:///path`, or `memory:///` (see *Stored pictures*) |
+| `WT_SMTP_HOST` | none (no email) | SMTP server for outgoing email, e.g. `mail.example.com`. Needs the next four too, and `WT_BASE_URL` |
+| `WT_SMTP_PORT` | `465` | `465` for TLS from the start, or a STARTTLS port such as `587` |
+| `WT_SMTP_USER` | | SMTP username |
+| `WT_SMTP_PASSWORD` | | SMTP password |
+| `WT_MAIL_FROM` | | From address, e.g. `Wishful Thinking <wishes@example.com>` |
+| `WT_MAIL_DAILY_LIMIT` | `100` | Most emails the whole site sends in any 24 hours |
+| `WT_MAIL_LOG` | off | With no SMTP server, set to `1` to write emails to the log instead (development) |
 | `WT_ALLOW_PRIVATE_FETCH` | off | Let the importer fetch private/loopback addresses. Development only |
 
 ## How URL import works

@@ -8,7 +8,7 @@
   <form method="post" action="/login" class="stack">
     <input type="hidden" name="next" value="{{ next }}">
     <label>Email<input type="email" name="email" value="{{ email }}" required autofocus autocomplete="email"></label>
-    <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+    <label>Password<input type="password" name="password" required autocomplete="current-password">{% if can_reset %}<small><a href="/forgot">Forgot your password?</a></small>{% endif %}</label>
     <button class="btn btn-block" type="submit">Sign in</button>
   </form>
   <p class="muted small center">New here? <a href="/signup?next={{ next|urlencode }}">Create an account</a></p>

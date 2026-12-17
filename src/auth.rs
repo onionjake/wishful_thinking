@@ -76,9 +76,91 @@ pub async fn reset_password(db: &Db, email: &str) -> anyhow::Result<Option<Strin
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE password_resets SET used = 1 WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     crate::oauth::revoke_all(&mut *tx, user_id).await?;
     tx.commit().await?;
     Ok(Some(password))
+}
+
+/// How long an emailed reset link works.
+pub const RESET_LINK_MINUTES: i64 = 60;
+
+/// The account with this email, if there is one.
+pub async fn user_by_email(db: &Db, email: &str) -> sqlx::Result<Option<User>> {
+    sqlx::query_as("SELECT id, email, display_name FROM users WHERE email = ?")
+        .bind(email.trim().to_lowercase())
+        .fetch_optional(db)
+        .await
+}
+
+/// A new reset link's token for this account. (How often one can be emailed is up to
+/// [`crate::mail::allow`].)
+pub async fn create_reset_link(db: &Db, user_id: i64) -> sqlx::Result<String> {
+    let token = util::random_token(32);
+    sqlx::query(
+        "INSERT INTO password_resets (token_hash, user_id, expires_at)
+         VALUES (?, ?, datetime('now', '+' || ? || ' minutes'))",
+    )
+    .bind(util::sha256_hex(&token))
+    .bind(user_id)
+    .bind(RESET_LINK_MINUTES)
+    .execute(db)
+    .await?;
+    Ok(token)
+}
+
+const RESET_LINK_USER: &str =
+    "SELECT u.id, u.email, u.display_name FROM password_resets r JOIN users u ON u.id = r.user_id
+      WHERE r.token_hash = ? AND r.used = 0 AND r.expires_at > datetime('now')";
+
+/// The account a reset link is for, while the link still works.
+pub async fn reset_link_user(db: &Db, token: &str) -> sqlx::Result<Option<User>> {
+    sqlx::query_as(
+        RESET_LINK_USER,
+    )
+    .bind(util::sha256_hex(token))
+    .fetch_optional(db)
+    .await
+}
+
+/// Set a new password with a reset link: the link and any others for the account stop working,
+/// and every session and connected app is signed out. Returns the account, or `None` if the
+/// link has expired or was used.
+pub async fn finish_password_reset(
+    db: &Db,
+    token: &str,
+    password: &str,
+) -> anyhow::Result<Option<User>> {
+    let hash = hash_password(password).await?;
+    let mut tx = db.begin().await?;
+    let user: Option<User> = sqlx::query_as(
+        RESET_LINK_USER,
+    )
+    .bind(util::sha256_hex(token))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(hash)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE password_resets SET used = 1 WHERE user_id = ?")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    crate::oauth::revoke_all(&mut *tx, user.id).await?;
+    tx.commit().await?;
+    Ok(Some(user))
 }
 
 pub fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {

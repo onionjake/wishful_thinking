@@ -47,12 +47,22 @@ jobs:
         env:
           WT_BASE_URL: ${{ vars.WT_BASE_URL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          WT_SMTP_HOST: ${{ vars.WT_SMTP_HOST }}
+          WT_SMTP_PORT: ${{ vars.WT_SMTP_PORT }}
+          WT_SMTP_USER: ${{ vars.WT_SMTP_USER }}
+          WT_SMTP_PASSWORD: ${{ secrets.WT_SMTP_PASSWORD }}
+          WT_MAIL_FROM: ${{ vars.WT_MAIL_FROM }}
         run: |
           scp target/release/wishful_thinking prod:/srv/wishful/wishful_thinking.new
           scp deploy/wishful.service prod:/srv/wishful/wishful.service
           ssh prod 'umask 077 && cat > /srv/wishful/.env' <<EOF
           WT_BASE_URL=${WT_BASE_URL}
           ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+          WT_SMTP_HOST=${WT_SMTP_HOST}
+          WT_SMTP_PORT=${WT_SMTP_PORT}
+          WT_SMTP_USER=${WT_SMTP_USER}
+          WT_SMTP_PASSWORD=${WT_SMTP_PASSWORD}
+          WT_MAIL_FROM="${WT_MAIL_FROM}"
           EOF
           ssh prod 'set -e
             cd /srv/wishful

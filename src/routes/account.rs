@@ -1,4 +1,4 @@
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -8,7 +8,8 @@ use serde::Deserialize;
 use crate::auth::{self, redirect_flash};
 use crate::db::User;
 use crate::error::{AppError, AppResult};
-use crate::templates::{render, AccountPage, Ctx, LoginPage, SignupPage};
+use crate::mail::Email;
+use crate::templates::{render, AccountPage, Ctx, ForgotPage, LoginPage, ResetPage, SignupPage};
 use crate::util;
 use crate::AppState;
 
@@ -136,6 +137,7 @@ pub async fn login_page(
         email: String::new(),
         error: None,
         invite_family,
+        can_reset: state.mailer.enabled(),
     })
 }
 
@@ -174,6 +176,7 @@ pub async fn login(
             email,
             error: Some("That email and password don't match.".into()),
             invite_family,
+            can_reset: state.mailer.enabled(),
         });
     }
     let cookie = auth::start_session(&state, row.unwrap().0).await?;
@@ -293,4 +296,126 @@ async fn account_error(state: &AppState, ctx: Ctx, user: User, error: &str) -> A
         user,
         error: Some(error.to_string()),
     })
+}
+
+/// "Forgot your password?" Only offered when the app can send email.
+pub async fn forgot_page(State(state): State<AppState>, ctx: Ctx) -> AppResult<Response> {
+    if !state.mailer.enabled() {
+        return Err(AppError::NotFound);
+    }
+    render(ForgotPage {
+        ctx,
+        email: String::new(),
+        error: None,
+        sent: false,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ForgotForm {
+    email: String,
+}
+
+/// Email a reset link. The page says the same whether or not the address has an account.
+pub async fn forgot(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Form(f): Form<ForgotForm>,
+) -> AppResult<Response> {
+    if !state.mailer.enabled() {
+        return Err(AppError::NotFound);
+    }
+    let email = f.email.trim().to_lowercase();
+    if !crate::mail::valid_address(&email) {
+        return render(ForgotPage {
+            ctx,
+            email,
+            error: Some("Please enter a valid email address.".into()),
+            sent: false,
+        });
+    }
+    if let Some(user) = auth::user_by_email(&state.db, &email).await? {
+        if state
+            .allow_email(crate::mail::Kind::Reset, None, &user.email)
+            .await?
+            .is_ok()
+        {
+            let token = auth::create_reset_link(&state.db, user.id).await?;
+            let link = state.absolute(&ctx.base_url, &format!("/reset/{token}"));
+            state.mailer.send(Email {
+                to: user.email.clone(),
+                reply_to: None,
+                subject: "Reset your Wishful Thinking password".into(),
+                body: format!(
+                    "Hi {name},\n\n\
+                     Someone (hopefully you) asked to reset the password for {email} on Wishful Thinking.\n\n\
+                     Choose a new password here:\n{link}\n\n\
+                     The link works once, for the next {mins} minutes.\n\n\
+                     If you didn't ask for this, ignore this email: your password stays the same.\n",
+                    name = user.display_name,
+                    email = user.email,
+                    mins = auth::RESET_LINK_MINUTES,
+                ),
+            });
+        }
+    }
+    render(ForgotPage {
+        ctx,
+        email,
+        error: None,
+        sent: true,
+    })
+}
+
+pub async fn reset_page(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Path(token): Path<String>,
+) -> AppResult<Response> {
+    let email = auth::reset_link_user(&state.db, &token)
+        .await?
+        .map(|u| u.email);
+    render(ResetPage {
+        ctx,
+        token,
+        email,
+        error: None,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ResetForm {
+    password: String,
+}
+
+/// Set the new password, then sign in with it.
+pub async fn reset(
+    State(state): State<AppState>,
+    ctx: Ctx,
+    Path(token): Path<String>,
+    Form(f): Form<ResetForm>,
+) -> AppResult<Response> {
+    if f.password.chars().count() < 8 {
+        let email = auth::reset_link_user(&state.db, &token)
+            .await?
+            .map(|u| u.email);
+        return render(ResetPage {
+            ctx,
+            token,
+            email,
+            error: Some("Passwords need at least 8 characters.".into()),
+        });
+    }
+    let Some(user) = auth::finish_password_reset(&state.db, &token, &f.password).await? else {
+        return render(ResetPage {
+            ctx,
+            token,
+            email: None,
+            error: None,
+        });
+    };
+    let cookie = auth::start_session(&state, user.id).await?;
+    let mut resp = redirect_flash("/", "ok", "Password changed. You're signed in.");
+    resp.headers_mut().append(SET_COOKIE, cookie);
+    Ok(resp)
 }

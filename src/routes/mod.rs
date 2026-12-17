@@ -33,6 +33,11 @@ pub fn router(state: AppState) -> Router {
         .route("/signup", get(account::signup_page).post(account::signup))
         .route("/login", get(account::login_page).post(account::login))
         .route("/logout", post(account::logout))
+        .route("/forgot", get(account::forgot_page).post(account::forgot))
+        .route(
+            "/reset/{token}",
+            get(account::reset_page).post(account::reset),
+        )
         .route(
             "/account",
             get(account::account_page).post(account::update_account),

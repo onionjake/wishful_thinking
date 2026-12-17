@@ -2763,3 +2763,236 @@ async fn a_stale_tab_cannot_act_as_the_wrong_person() {
         "{home}"
     );
 }
+
+/// The link in an email body that starts with this path.
+fn link_in(body: &str, path: &str) -> String {
+    let start = body.find(&format!("http://wishful.test{path}")).expect("link in email");
+    body[start + "http://wishful.test".len()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn forgotten_password_is_reset_by_email() {
+    let state = AppState::new(Config::for_tests()).await.unwrap();
+    let app = app(state.clone());
+    let mut c = Client::new(&app);
+    c.signup("Sarah Lee", "sarah@example.com").await;
+    let mut other_device = Client::new(&app);
+    other_device
+        .post(
+            "/login",
+            &[("email", "sarah@example.com"), ("password", "correct horse")],
+        )
+        .await;
+    c.post("/logout", &[]).await;
+    assert!(c.get("/login").await.body.contains("/forgot"));
+
+    // An unknown address gets the same answer, and no email.
+    let r = c.post("/forgot", &[("email", "nobody@example.com")]).await;
+    assert!(r.body.contains("we&#x27;ve emailed") || r.body.contains("we've emailed"));
+    assert!(state.mailer.sent().is_empty());
+
+    let r = c.post("/forgot", &[("email", " Sarah@Example.com ")]).await;
+    assert!(r.body.contains("emailed it a link"));
+    let sent = state.mailer.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, "sarah@example.com");
+    let link = link_in(&sent[0].body, "/reset/");
+
+    // Asking again straight away doesn't send another.
+    c.post("/forgot", &[("email", "sarah@example.com")]).await;
+    assert_eq!(state.mailer.sent().len(), 1);
+
+    assert!(c.get(&link).await.body.contains("Choose a new password"));
+    let short = c.post(&link, &[("password", "short")]).await;
+    assert!(short.body.contains("at least 8 characters"));
+    let done = c.post(&link, &[("password", "new battery staple")]).await;
+    assert_eq!(done.location.as_deref(), Some("/"));
+    assert!(c.get("/").await.body.contains("Hi Sarah Lee"));
+
+    // Other sessions are signed out, the old password is gone, and the link is spent.
+    assert!(other_device.get("/").await.body.contains("Start a wish list"));
+    let old = other_device
+        .post(
+            "/login",
+            &[("email", "sarah@example.com"), ("password", "correct horse")],
+        )
+        .await;
+    assert_eq!(old.status, StatusCode::OK);
+    let new = other_device
+        .post(
+            "/login",
+            &[("email", "sarah@example.com"), ("password", "new battery staple")],
+        )
+        .await;
+    assert_eq!(new.status, StatusCode::SEE_OTHER);
+    assert!(Client::new(&app).get(&link).await.body.contains("expired"));
+    let again = Client::new(&app)
+        .post(&link, &[("password", "another password")])
+        .await;
+    assert!(again.body.contains("expired"));
+    assert_eq!(again.location, None);
+}
+
+#[tokio::test]
+async fn invites_can_be_emailed() {
+    let state = AppState::new(Config::for_tests()).await.unwrap();
+    let app = app(state.clone());
+    let mut a = Client::new(&app);
+    a.signup("Ann", "ann@example.com").await;
+    let r = a.post("/families", &[("name", "The Lees")]).await;
+    let fid = id_from_location(r.location.as_deref().unwrap(), "/families/");
+    assert!(a.get(&format!("/families/{fid}")).await.body.contains("Email it to"));
+
+    let bad = a
+        .post(
+            &format!("/families/{fid}/invites"),
+            &[("expires_days", "7"), ("max_uses", "1"), ("email", "not an address")],
+        )
+        .await;
+    assert!(bad.location.is_some());
+    assert!(state.mailer.sent().is_empty());
+
+    a.post(
+        &format!("/families/{fid}/invites"),
+        &[("expires_days", "7"), ("max_uses", "1"), ("email", "bob@example.com")],
+    )
+    .await;
+    let sent = state.mailer.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, "bob@example.com");
+    assert!(sent[0].subject.contains("Ann invited you to The Lees"));
+    assert_eq!(sent[0].reply_to.as_ref().unwrap().email.to_string(), "ann@example.com");
+    assert!(sent[0].body.contains("7 days"));
+    let page = a.get(&format!("/families/{fid}")).await.body;
+    assert!(page.contains("emailed to bob@example.com"));
+
+    let join = link_in(&sent[0].body, "/join/");
+    let mut b = Client::new(&app);
+    b.signup("Bob", "bob@example.com").await;
+    b.post(&join, &[]).await;
+    assert_eq!(b.get(&format!("/families/{fid}")).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn without_email_its_features_are_hidden() {
+    let config = Config {
+        mail: wishful_thinking::mail::MailConfig::Off,
+        ..Config::for_tests()
+    };
+    let app = app(AppState::new(config).await.unwrap());
+    let mut c = Client::new(&app);
+    assert!(!c.get("/login").await.body.contains("/forgot"));
+    assert_eq!(c.get("/forgot").await.status, StatusCode::NOT_FOUND);
+    c.signup("Ann", "ann@example.com").await;
+    let r = c.post("/families", &[("name", "Fam")]).await;
+    let fid = id_from_location(r.location.as_deref().unwrap(), "/families/");
+    assert!(!c.get(&format!("/families/{fid}")).await.body.contains("Email it to"));
+}
+
+#[tokio::test]
+async fn email_limits_survive_deleting_things() {
+    use wishful_thinking::mail::{allow, Kind, Refused};
+    let state = AppState::new(Config::for_tests()).await.unwrap();
+    let app = app(state.clone());
+    let mut a = Client::new(&app);
+    a.signup("Ann", "ann@example.com").await;
+
+    // Emailing an address again straight away is refused, even from a different family that
+    // has since been deleted.
+    let r = a.post("/families", &[("name", "One")]).await;
+    let one = id_from_location(r.location.as_deref().unwrap(), "/families/");
+    a.post(&format!("/families/{one}/invites"), &[("email", "bob@example.com")])
+        .await;
+    a.post(&format!("/families/{one}/delete"), &[]).await;
+    let r = a.post("/families", &[("name", "Two")]).await;
+    let two = id_from_location(r.location.as_deref().unwrap(), "/families/");
+    a.post(&format!("/families/{two}/invites"), &[("email", "BOB@example.com")])
+        .await;
+    assert_eq!(state.mailer.sent().len(), 1);
+    assert!(!a.get(&format!("/families/{two}")).await.body.contains("emailed to"));
+
+    // Invites to an address don't stop it getting a reset link; a second link straight away
+    // isn't sent.
+    let mut b = Client::new(&app);
+    b.signup("Bob", "bob@example.com").await;
+    b.post("/logout", &[]).await;
+    b.post("/forgot", &[("email", "bob@example.com")]).await;
+    assert_eq!(state.mailer.sent().len(), 2);
+    b.post("/forgot", &[("email", "bob@example.com")]).await;
+    assert_eq!(state.mailer.sent().len(), 2);
+
+    // Someone who isn't in the family can't use up anyone's limits.
+    let mut c = Client::new(&app);
+    c.signup("Cy", "cy@example.com").await;
+    let r = c
+        .post(&format!("/families/{two}/invites"), &[("email", "carol@example.com")])
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let logged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM email_log")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(logged, 2);
+
+    // The whole site has a daily limit, whoever sends and to whoever (two sent so far, one an
+    // invite). Invites stop at 80% of it, leaving room for reset links.
+    let db = &state.db;
+    assert_eq!(
+        allow(db, 3, Kind::Invite, Some(7), "x@example.com").await.unwrap(),
+        Ok(())
+    );
+    assert_eq!(
+        allow(db, 3, Kind::Invite, Some(7), "y@example.com").await.unwrap(),
+        Err(Refused::SiteLimit)
+    );
+    assert_eq!(allow(db, 4, Kind::Reset, None, "y@example.com").await.unwrap(), Ok(()));
+    assert_eq!(
+        allow(db, 4, Kind::Reset, None, "z@example.com").await.unwrap(),
+        Err(Refused::SiteLimit)
+    );
+    // And one person can only send so many invites.
+    for i in 0..20 {
+        let to = format!("p{i}@example.com");
+        assert_eq!(allow(db, 1000, Kind::Invite, Some(9), &to).await.unwrap(), Ok(()));
+    }
+    assert_eq!(
+        allow(db, 1000, Kind::Invite, Some(9), "q@example.com").await.unwrap(),
+        Err(Refused::SenderLimit)
+    );
+}
+
+#[tokio::test]
+async fn bad_mail_settings_turn_email_off_instead_of_stopping_the_site() {
+    use wishful_thinking::mail::{MailConfig, SmtpConfig};
+    let smtp = SmtpConfig {
+        host: "mail.example.com".into(),
+        port: 465,
+        user: "wishes".into(),
+        password: "secret".into(),
+        from: "Wishful Thinking".into(), // no address
+        daily_limit: 100,
+    };
+    let state = AppState::new(Config {
+        mail: MailConfig::Smtp(smtp.clone()),
+        ..Config::for_tests()
+    })
+    .await
+    .unwrap();
+    assert!(!state.mailer.enabled());
+    // Nor is email sent with links built from the Host header.
+    let state = AppState::new(Config {
+        mail: MailConfig::Smtp(SmtpConfig {
+            from: "wishes@example.com".into(),
+            ..smtp
+        }),
+        base_url: None,
+        ..Config::for_tests()
+    })
+    .await
+    .unwrap();
+    assert!(!state.mailer.enabled());
+}

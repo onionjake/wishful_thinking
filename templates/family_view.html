@@ -34,6 +34,9 @@
             <select name="max_uses"><option value="1">1 person</option><option value="10">up to 10</option><option value="0" selected>unlimited</option></select>
           </label>
         </div>
+        {% if can_email %}
+        <label class="small">Email it to <span class="muted">(optional)</span><input type="email" name="email" placeholder="grandma@example.com" autocomplete="off"></label>
+        {% endif %}
         <button class="btn" type="submit">Create invite link</button>
       </form>
       {% for inv in invites %}
@@ -43,7 +46,7 @@
           <button class="btn btn-small" type="button" data-copy="#invite-{{ inv.id }}">Copy</button>
         </div>
         <p class="muted small">
-          By {{ inv.created_by_name }} · used {{ inv.uses }}{% if let Some(m) = inv.max_uses %}/{{ m }}{% endif %}
+          By {{ inv.created_by_name }}{% if let Some(to) = inv.emailed_to %}, emailed to {{ to }}{% endif %} · used {{ inv.uses }}{% if let Some(m) = inv.max_uses %}/{{ m }}{% endif %}
           · {% if let Some(e) = inv.expires_at %}expires {{ e }}{% else %}never expires{% endif %}
           {% if is_owner || inv.created_by == me %}
           <form method="post" action="/families/{{ family.id }}/invites/{{ inv.id }}/revoke" class="inline"><button class="linklike danger" type="submit">Revoke</button></form>

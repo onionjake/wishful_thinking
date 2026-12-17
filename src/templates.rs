@@ -137,6 +137,28 @@ pub struct LoginPage {
     pub email: String,
     pub error: Option<String>,
     pub invite_family: Option<String>,
+    /// Whether to offer "Forgot your password?" (only when the app can send email).
+    pub can_reset: bool,
+}
+
+#[derive(Template)]
+#[template(path = "forgot.html")]
+pub struct ForgotPage {
+    pub ctx: Ctx,
+    pub email: String,
+    pub error: Option<String>,
+    /// The form was sent: say to check email.
+    pub sent: bool,
+}
+
+#[derive(Template)]
+#[template(path = "reset.html")]
+pub struct ResetPage {
+    pub ctx: Ctx,
+    pub token: String,
+    /// The account the link is for, or `None` if the link no longer works.
+    pub email: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Template)]
@@ -425,6 +447,7 @@ pub struct InviteView {
     pub expires_at: Option<String>,
     pub uses: i64,
     pub max_uses: Option<i64>,
+    pub emailed_to: Option<String>,
 }
 
 #[derive(Template)]
@@ -437,6 +460,8 @@ pub struct FamilyPage {
     pub invites: Vec<InviteView>,
     pub is_owner: bool,
     pub me: i64,
+    /// Whether invites can be emailed from here.
+    pub can_email: bool,
 }
 
 #[derive(Template)]

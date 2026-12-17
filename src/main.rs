@@ -5,7 +5,7 @@ use tracing_subscriber::EnvFilter;
 use wishful_thinking::{app, auth, db, images, AppState, Config};
 
 const USAGE: &str =
-    "usage: wishful_thinking [reset-password EMAIL | retry-pictures | reset-pictures]";
+    "usage: wishful_thinking [reset-password EMAIL | test-email ADDRESS | retry-pictures | reset-pictures]";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -18,6 +18,7 @@ async fn main() -> anyhow::Result<()> {
     {
         [] => {}
         ["reset-password", email] => return reset_password(email).await,
+        ["test-email", to] => return test_email(to).await,
         ["retry-pictures"] => return retry_pictures().await,
         ["reset-pictures"] => return reset_pictures().await,
         _ => {
@@ -43,9 +44,18 @@ async fn main() -> anyhow::Result<()> {
     let bind = config.bind.clone();
     let state = AppState::new(config).await?;
     tracing::info!(storage = ?state.storage, "pictures are kept in this store");
+    match (&state.config.mail, state.mailer.enabled()) {
+        (wishful_thinking::mail::MailConfig::Smtp(smtp), true) => {
+            tracing::info!(host = %smtp.host, port = smtp.port, from = %smtp.from, "email enabled")
+        }
+        (wishful_thinking::mail::MailConfig::Log, _) => {
+            tracing::info!("email is written to the log (WT_MAIL_LOG)")
+        }
+        _ => tracing::info!("email disabled"),
+    }
     images::spawn_worker(state.clone());
 
-    // Expired sessions, OAuth codes and app connections are swept hourly.
+    // Expired sessions, reset links, OAuth codes and app connections are swept hourly.
     let db = state.db.clone();
     tokio::spawn(async move {
         loop {
@@ -58,6 +68,14 @@ async fn main() -> anyhow::Result<()> {
                 .await
             {
                 tracing::warn!(error = %e, "session cleanup failed");
+            }
+            for sweep in [
+                "DELETE FROM password_resets WHERE used = 1 OR expires_at < datetime('now')",
+                "DELETE FROM email_log WHERE created_at < datetime('now', '-2 days')",
+            ] {
+                if let Err(e) = sqlx::query(sweep).execute(&db).await {
+                    tracing::warn!(error = %e, "reset link or email log cleanup failed");
+                }
             }
             if let Err(e) = wishful_thinking::oauth::sweep(&db).await {
                 tracing::warn!(error = %e, "OAuth cleanup failed");
@@ -72,6 +90,30 @@ async fn main() -> anyhow::Result<()> {
         listener.local_addr()?
     );
     axum::serve(listener, app(state)).await?;
+    Ok(())
+}
+
+/// `wishful_thinking test-email ADDRESS`: send one email with the server's mail settings and
+/// say whether the mail server took it. Doesn't count towards the sending limits.
+async fn test_email(to: &str) -> anyhow::Result<()> {
+    let mail = wishful_thinking::config::mail_from_env()?;
+    let mailer = wishful_thinking::mail::Mailer::new(&mail)?;
+    match &mail {
+        wishful_thinking::mail::MailConfig::Smtp(smtp) => {
+            println!("Sending through {}:{} as {} ...", smtp.host, smtp.port, smtp.from)
+        }
+        _ => anyhow::bail!("no mail server set up (WT_SMTP_HOST is empty)"),
+    }
+    mailer
+        .send_now(wishful_thinking::mail::Email {
+            to: to.to_string(),
+            reply_to: None,
+            subject: "Wishful Thinking test email".into(),
+            body: "This is a test email from Wishful Thinking. If you can read it, email works.\n"
+                .into(),
+        })
+        .await?;
+    println!("The mail server took it. Check {to}'s inbox (and spam folder).");
     Ok(())
 }
 
